@@ -312,52 +312,53 @@ function handleStatsContextMenu(event: MouseEvent) {
           v-if="showStats && statsPage === 0"
           class="stats-detail"
         >
-          <div class="detail-section">
-            <div class="detail-title">
-              📅 {{ $t('pages.main.stats.activeToday') }}
+          <template v-if="isGamepadMode">
+            <div class="detail-section">
+              <div class="detail-title">
+                🎮 {{ $t('pages.main.stats.gamepadToday') }}
+              </div>
+              <div class="detail-row">
+                <span>{{ $t('pages.main.stats.gamepadPresses') }}</span>
+                <span class="detail-num">{{ formatNumber(statsStore.todayGamepadPresses) }}</span>
+              </div>
+              <div class="detail-row">
+                <span>{{ $t('pages.main.stats.gamepadStickTime') }}</span>
+                <span class="detail-num">{{ formatTime(statsStore.todayGamepadStickSeconds) }}</span>
+              </div>
             </div>
-            <div class="detail-row">
-              <span class="detail-num">{{ formatTime(statsStore.todayActiveSeconds) }}</span>
+            <div class="detail-section">
+              <div class="detail-title">
+                🕰️ {{ $t('pages.main.stats.lastTime') }}
+              </div>
+              <div class="detail-row">
+                <span>{{ $t('pages.main.stats.gamepadPresses') }}</span>
+                <span class="detail-num">{{ formatNumber(statsStore.lastGamepadPresses) }}</span>
+              </div>
             </div>
-          </div>
-          <div class="detail-section">
-            <div class="detail-title">
-              📊 {{ $t('pages.main.stats.todayStats') }}
+          </template>
+          <template v-else>
+            <div class="detail-section">
+              <div class="detail-title">
+                📅 {{ $t('pages.main.stats.activeToday') }}
+              </div>
+              <div class="detail-row">
+                <span class="detail-num">{{ formatTime(statsStore.todayActiveSeconds) }}</span>
+              </div>
             </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.keyPresses') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.todayKeyPresses) }}</span>
+            <div class="detail-section">
+              <div class="detail-title">
+                🕰️ {{ $t('pages.main.stats.lastTime') }}
+              </div>
+              <div class="detail-row">
+                <span>{{ $t('pages.main.stats.keys') }}</span>
+                <span class="detail-num">{{ formatNumber(statsStore.lastKeyPresses) }}</span>
+              </div>
+              <div class="detail-row">
+                <span>{{ $t('pages.main.stats.clicks') }}</span>
+                <span class="detail-num">{{ formatNumber(statsStore.lastMouseClicks) }}</span>
+              </div>
             </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.mouseClicks') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.todayMouseClicks) }}</span>
-            </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.gamepadPresses') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.todayGamepadPresses) }}</span>
-            </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.gamepadStickTime') }}</span>
-              <span class="detail-num">{{ formatTime(statsStore.todayGamepadStickSeconds) }}</span>
-            </div>
-          </div>
-          <div class="detail-section">
-            <div class="detail-title">
-              🕰️ {{ $t('pages.main.stats.lastTime') }}
-            </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.keys') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.lastKeyPresses) }}</span>
-            </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.clicks') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.lastMouseClicks) }}</span>
-            </div>
-            <div class="detail-row">
-              <span>{{ $t('pages.main.stats.gamepadPresses') }}</span>
-              <span class="detail-num">{{ formatNumber(statsStore.lastGamepadPresses) }}</span>
-            </div>
-          </div>
+          </template>
         </div>
       </Transition>
 
