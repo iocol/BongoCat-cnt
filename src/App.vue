@@ -149,7 +149,12 @@ useTauriListen(LISTEN_KEY.APP_EXITING, async () => {
   stopPersistTimer()
   await buddyStore.$tauri.saveNow()
   if (buddyStore.connected) {
-    await buddyStore.stop()
+    try {
+      await buddyStore.stop()
+    } catch (e: any) {
+      // buddy stop failure during exit is non-fatal
+      error(`buddy stop on exit failed: ${typeof e === 'string' ? e : String(e)}`)
+    }
   }
 })
 
