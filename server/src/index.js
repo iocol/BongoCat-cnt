@@ -9,9 +9,6 @@ const CLIENT_TIMEOUT_MS = 15_000
 const MAX_ROOMS = Number(process.env.MAX_ROOMS || 500)
 const MAX_CLIENTS_PER_ROOM = Number(process.env.MAX_CLIENTS_PER_ROOM || 50)
 
-// Emoji reactions allowed between friends (adjust this list as needed)
-const ALLOWED_REACTIONS = new Set(['❤️', '🤣', '🔥', '👏', '🎉', '👍', '😄'])
-
 const rooms = new Map()
 
 function now() {
@@ -181,8 +178,8 @@ wss.on('connection', (ws, req) => {
       const fromClientId = String(payload.clientId || clientId)
       const emoji = String(payload.emoji || '')
 
-      if (!ALLOWED_REACTIONS.has(emoji)) {
-        sendJSON(ws, { type: 'error', code: 'BAD_REACTION', message: `invalid reaction: ${emoji}` })
+      if (!emoji) {
+        sendJSON(ws, { type: 'error', code: 'BAD_REACTION', message: 'emoji is required' })
         return
       }
 
