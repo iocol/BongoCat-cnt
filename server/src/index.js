@@ -72,7 +72,8 @@ function sendJSON(ws, message) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`)
+  const host = req.headers.host || 'localhost'
+  const url = new URL(req.url, `http://${host}`)
   if (url.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ ok: true, uptime: process.uptime(), rooms: rooms.size }))
@@ -82,7 +83,7 @@ const server = http.createServer((req, res) => {
   res.end('not found')
 })
 
-const wss = new WebSocketServer({ server, path: '/ws' })
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 })
 
 wss.on('connection', (ws, req) => {
   console.log('[ws] new connection from', req.socket.remoteAddress);
