@@ -9,6 +9,9 @@ const CLIENT_TIMEOUT_MS = 15_000
 const MAX_ROOMS = Number(process.env.MAX_ROOMS || 500)
 const MAX_CLIENTS_PER_ROOM = Number(process.env.MAX_CLIENTS_PER_ROOM || 50)
 
+// Emoji reactions allowed between friends (adjust this list as needed)
+const ALLOWED_REACTIONS = new Set(['❤️', '🤣', '🔥', '👏', '🎉', '👍', '😄'])
+
 const rooms = new Map()
 
 function now() {
@@ -170,6 +173,45 @@ wss.on('connection', (ws, req) => {
     if (payload.type === 'heartbeat') {
       client.updatedAt = now()
       sendJSON(ws, { type: 'heartbeat_ack', ts: Math.floor(now() / 1000) })
+      return
+    }
+
+    if (payload.type === 'reaction') {
+      const toClientId = String(payload.to_client_id || '')
+      const fromClientId = String(payload.clientId || clientId)
+      const emoji = String(payload.emoji || '')
+
+      if (!ALLOWED_REACTIONS.has(emoji)) {
+        sendJSON(ws, { type: 'error', code: 'BAD_REACTION', message: `invalid reaction: ${emoji}` })
+        return
+      }
+
+      const room = rooms.get(roomId)
+      if (!room || !room.clients.has(toClientId)) {
+        sendJSON(ws, { type: 'error', code: 'TO_NOT_FOUND', message: 'target client not found' })
+        return
+      }
+      if (toClientId === fromClientId) {
+        sendJSON(ws, { type: 'error', code: 'SELF_REACTION', message: 'cannot send reaction to yourself' })
+        return
+      }
+
+      const targetClient = room.clients.get(toClientId)
+      if (!targetClient || !targetClient.ws) {
+        sendJSON(ws, { type: 'error', code: 'TO_NOT_FOUND', message: 'target client not found' })
+        return
+      }
+
+      client.updatedAt = now()
+      sendJSON(targetClient.ws, {
+        type: 'reaction',
+        from_client_id: fromClientId,
+        from_nickname: client.nickname,
+        to_client_id: toClientId,
+        emoji,
+        ts: Math.floor(now() / 1000),
+      })
+      sendJSON(ws, { type: 'reaction_ack', ts: Math.floor(now() / 1000) })
       return
     }
 
