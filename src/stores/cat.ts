@@ -54,7 +54,7 @@ export const useCatStore = defineStore('cat', () => {
     motionSound: true,
     behavior: true,
     autoReleaseDelay: 3,
-    maxFPS: 60,
+    maxFPS: 30,
     ignoreMouse: false,
   })
 

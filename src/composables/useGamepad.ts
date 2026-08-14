@@ -1,10 +1,8 @@
 import type { LiteralUnion } from 'type-fest'
 
-import { invoke } from '@tauri-apps/api/core'
 import { computed, reactive, watch } from 'vue'
 
-import { INVOKE_KEY, LISTEN_KEY } from '@/constants'
-import { useModelStore } from '@/stores/model'
+import { LISTEN_KEY } from '@/constants'
 import live2d from '@/utils/live2d'
 
 import { useModel } from './useModel'
@@ -32,8 +30,21 @@ interface Sticks {
 
 const INITIAL_STICK_STATE: StickState = { x: 0, y: 0, moved: false, pressed: false }
 
+const STICK_AXES: Record<string, keyof Sticks> = {
+  LeftStickX: 'left',
+  LeftStickY: 'left',
+  RightStickX: 'right',
+  RightStickY: 'right',
+}
+
+const STICK_PARAMETERS: Record<string, string> = {
+  LeftStickX: 'CatParamStickLX',
+  LeftStickY: 'CatParamStickLY',
+  RightStickX: 'CatParamStickRX',
+  RightStickY: 'CatParamStickRY',
+}
+
 export function useGamepad() {
-  const modelStore = useModelStore()
   const { handlePress, handleRelease, handleAxisChange } = useModel()
   const sticks = reactive<Sticks>({
     left: { ...INITIAL_STICK_STATE },
@@ -44,14 +55,6 @@ export function useGamepad() {
     left: sticks.left.moved || sticks.left.pressed,
     right: sticks.right.moved || sticks.right.pressed,
   }))
-
-  watch(() => modelStore.currentModel?.mode, (mode) => {
-    if (mode === 'gamepad') {
-      return invoke(INVOKE_KEY.START_GAMEPAD_LISTING)
-    }
-
-    invoke(INVOKE_KEY.STOP_GAMEPAD_LISTING)
-  }, { immediate: true })
 
   watch(sticks.left, ({ x, y, moved, pressed }) => {
     sticks.left.moved = x !== 0 || y !== 0
@@ -66,36 +69,33 @@ export function useGamepad() {
   }, { deep: true })
 
   useTauriListen<GamepadEvent>(LISTEN_KEY.GAMEPAD_CHANGED, ({ payload }) => {
-    const { name, value } = payload
+    const { kind, name, value } = payload
 
-    switch (name) {
-      case 'LeftStickX':
-        sticks.left.x = value
+    const stickSide = STICK_AXES[name]
 
-        return handleAxisChange('CatParamStickLX', value)
-      case 'LeftStickY':
-        sticks.left.y = value
+    if (stickSide) {
+      const stick = sticks[stickSide]
+      const axis = name.endsWith('X') ? 'x' : 'y'
 
-        return handleAxisChange('CatParamStickLY', value)
-      case 'RightStickX':
-        sticks.right.x = value
+      stick[axis] = value
 
-        return handleAxisChange('CatParamStickRX', value)
-      case 'RightStickY':
-        sticks.right.y = value
-
-        return handleAxisChange('CatParamStickRY', value)
-      case 'LeftThumb':
-        sticks.left.pressed = value !== 0
-
-        return live2d.setParameterValue('CatParamStickLeftDown', value !== 0)
-      case 'RightThumb':
-        sticks.right.pressed = value !== 0
-
-        return live2d.setParameterValue('CatParamStickRightDown', value !== 0)
-      default:
-        return value > 0 ? handlePress(name) : handleRelease(name)
+      return handleAxisChange(STICK_PARAMETERS[name], value)
     }
+
+    if (name === 'LeftThumb' || name === 'RightThumb') {
+      const stick = sticks[name === 'LeftThumb' ? 'left' : 'right']
+      stick.pressed = value !== 0
+
+      return live2d.setParameterValue(name === 'LeftThumb' ? 'CatParamStickLeftDown' : 'CatParamStickRightDown', value !== 0)
+    }
+
+    if (kind !== 'ButtonChanged') return
+
+    if (value > 0) {
+      return handlePress(name)
+    }
+
+    return handleRelease(name)
   })
 
   return {
