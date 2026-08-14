@@ -4,6 +4,18 @@
       "hints": {
         "redrawing": "Redrawing...",
         "switching": "Switching..."
+      },
+      "stats": {
+        "keys": "Keys",
+        "clicks": "Clicks",
+        "activeToday": "Active Today",
+        "lastTime": "Last Time",
+        "todayStats": "Today Stats",
+        "keyPresses": "Key Presses",
+        "mouseClicks": "Mouse Clicks",
+        "activeTime": "Active Time",
+        "buddyLeaderboard": "Buddy Leaderboard",
+        "noBuddies": "No buddy data"
       }
     },
     "preference": {
@@ -26,7 +38,12 @@
           "behavior": "Motions and Expressions",
           "autoReleaseDelay": "Auto Release Delay",
           "hideOnHover": "Hide on Hover",
-          "maxFPS": "Max Frame Rate"
+          "maxFPS": "Max Frame Rate",
+          "showStats": "Show Statistics Panel",
+          "statsPosition": "Statistics Panel Position",
+          "statsSettings": "Statistics Settings",
+          "resetStats": "Reset Statistics",
+          "calendarRecord": "Calendar Record"
         },
         "hints": {
           "mirrorMode": "When enabled, the model will be mirrored horizontally.",
@@ -40,7 +57,21 @@
           "windowSize": "Move mouse to window edge, or hold Shift and right-drag to resize.",
           "autoReleaseDelay": "On Windows, some system keys cannot capture release events and will auto-release after timeout.",
           "hideOnHover": "When enabled, the window hides automatically on mouse hover. You can set a delay; 0 means hide immediately.",
-          "maxFPS": "Limit the maximum frame rate for model rendering. Lowering the frame rate can reduce CPU/GPU usage."
+          "maxFPS": "Limit the maximum frame rate for model rendering. Lowering the frame rate can reduce CPU/GPU usage.",
+          "showStats": "Show key press and click statistics on the cat window.",
+          "statsPosition": "Choose the position of the statistics panel."
+        },
+        "options": {
+          "topLeft": "Top Left",
+          "topRight": "Top Right",
+          "bottomLeft": "Bottom Left",
+          "bottomRight": "Bottom Right"
+        },
+        "buttons": {
+          "resetAll": "Reset All",
+          "openCalendar": "Calendar Record",
+          "backToSettings": "Back to Settings",
+          "today": "Today"
         }
       },
       "general": {
@@ -147,6 +178,39 @@
           "feedbackIssues": "Feedback Issues",
           "viewLog": "View Logs"
         }
+      },
+      "buddy": {
+        "title": "Network",
+        "labels": {
+          "roomId": "Room Name",
+          "roomSecret": "Room Secret",
+          "serverUrl": "Server URL",
+          "nickname": "Nickname",
+          "status": "Connection Status"
+        },
+        "placeholders": {
+          "roomId": "Enter room name (e.g. bongocat)",
+          "roomSecret": "Enter room secret",
+          "serverUrl": "http://server:port",
+          "nickname": "Your nickname"
+        },
+        "buttons": {
+          "connect": "Connect",
+          "disconnect": "Disconnect",
+          "clear": "Clear"
+        },
+        "peerList": "Peers",
+        "status": {
+          "online": "Online",
+          "offline": "Offline",
+          "connecting": "Connecting...",
+          "connected": "Connected",
+          "disconnected": "Disconnected"
+        },
+        "hints": {
+          "noPeers": "Waiting for peers to join...",
+          "notConnected": "Connect to the network first"
+        }
       }
     }
   },
@@ -198,5 +262,11 @@
         "notFound": "Model master configuration file not found, please ensure the model files are complete."
       }
     }
+  },
+  "time": {
+    "seconds": "s",
+    "minutes": "m",
+    "hours": "h",
+    "days": "d"
   }
 }

@@ -12,6 +12,9 @@ import 'antdv-next/dist/reset.css'
 import './assets/css/global.scss'
 
 const pinia = createPinia()
-pinia.use(createPlugin({ saveOnChange: true }))
+pinia.use(createPlugin({
+  saveOnChange: false,
+  saveOnExit: true,
+}))
 
 createApp(App).use(router).use(pinia).use(i18n).mount('#app')

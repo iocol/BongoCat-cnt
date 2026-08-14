@@ -4,6 +4,21 @@
       "hints": {
         "redrawing": "重绘中...",
         "switching": "切换中..."
+      },
+      "stats": {
+        "keys": "按键",
+        "clicks": "点击",
+        "activeToday": "今日活跃",
+        "lastTime": "上次记录",
+        "todayStats": "今日统计",
+        "keyPresses": "按键次数",
+        "mouseClicks": "鼠标点击",
+        "activeTime": "活跃时间",
+        "gamepadToday": "今日手柄",
+        "gamepadPresses": "按键",
+        "gamepadStickTime": "摇杆",
+        "buddyLeaderboard": "好友榜",
+        "noBuddies": "暂无好友数据"
       }
     },
     "preference": {
@@ -26,7 +41,12 @@
           "behavior": "动作与表情",
           "autoReleaseDelay": "按键自动释放延迟",
           "hideOnHover": "鼠标移入隐藏",
-          "maxFPS": "最大帧率"
+          "maxFPS": "最大帧率",
+          "showStats": "显示统计面板",
+          "statsPosition": "统计面板位置",
+          "statsSettings": "统计设置",
+          "resetStats": "重置统计",
+          "calendarRecord": "日历记录"
         },
         "hints": {
           "mirrorMode": "启用后，模型将水平镜像翻转。",
@@ -40,7 +60,21 @@
           "windowSize": "将鼠标移至窗口边缘，或按住 Shift 并右键拖动，也可以调整窗口大小。",
           "autoReleaseDelay": "由于 Windows 下部分系统级按键无法捕获释放事件，超时后将自动视为已释放。",
           "hideOnHover": "启用后，鼠标悬停窗口时自动隐藏。可设置延迟时间，0 表示立即隐藏。",
-          "maxFPS": "限制模型渲染的最大帧率，降低帧率可以减少 CPU/GPU 占用。"
+          "maxFPS": "限制模型渲染的最大帧率，降低帧率可以减少 CPU/GPU 占用。",
+          "showStats": "在猫咪窗口上显示按键和点击统计。",
+          "statsPosition": "选择统计面板显示的位置。"
+        },
+        "options": {
+          "topLeft": "左上角",
+          "topRight": "右上角",
+          "bottomLeft": "左下角",
+          "bottomRight": "右下角"
+        },
+        "buttons": {
+          "resetAll": "重置全部",
+          "openCalendar": "日历记录",
+          "backToSettings": "返回设置",
+          "today": "今天"
         }
       },
       "general": {
@@ -147,6 +181,39 @@
           "feedbackIssues": "反馈问题",
           "viewLog": "查看日志"
         }
+      },
+      "buddy": {
+        "title": "网络连接",
+        "labels": {
+          "roomId": "房间号",
+          "roomSecret": "房间密码",
+          "serverUrl": "服务器地址",
+          "nickname": "昵称",
+          "status": "连接状态"
+        },
+        "placeholders": {
+          "roomId": "输入房间号（如 bongocat）",
+          "roomSecret": "输入房间密码",
+          "serverUrl": "http://服务器地址:端口",
+          "nickname": "你的昵称"
+        },
+        "buttons": {
+          "connect": "连接",
+          "disconnect": "断开连接",
+          "clear": "清除"
+        },
+        "peerList": "好友列表",
+        "status": {
+          "online": "在线",
+          "offline": "离线",
+          "connecting": "连接中...",
+          "connected": "已连接",
+          "disconnected": "未连接"
+        },
+        "hints": {
+          "noPeers": "等待好友加入...",
+          "notConnected": "请先连接网络"
+        }
       }
     }
   },
@@ -198,5 +265,11 @@
         "notFound": "未找到模型主配置文件，请确认模型文件是否完整。"
       }
     }
+  },
+  "time": {
+    "seconds": "秒",
+    "minutes": "分钟",
+    "hours": "小时",
+    "days": "天"
   }
 }
