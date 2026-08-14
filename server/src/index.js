@@ -1,4 +1,5 @@
-﻿import http from 'node:http'
+import crypto from 'node:crypto'
+import http from 'node:http'
 import process from 'node:process'
 import { WebSocketServer } from 'ws'
 
@@ -172,40 +173,6 @@ wss.on('connection', (ws, req) => {
       return
     }
 
-    if (payload.type === 'reaction') {
-      const toClientId = String(payload.to_client_id || '')
-      const fromClientId = String(payload.clientId || clientId)
-      const emoji = String(payload.emoji || '')
-
-      if (!ALLOWED_REACTIONS.has(emoji)) {
-        sendJSON(ws, { type: 'error', code: 'BAD_REACTION', message: invalid reaction:  })
-        return
-      }
-
-      const room = rooms.get(roomId)
-      if (!room || !room.clients.has(toClientId)) {
-        sendJSON(ws, { type: 'error', code: 'TO_NOT_FOUND', message: 'target client not found' })
-        return
-      }
-      if (toClientId === fromClientId) {
-        sendJSON(ws, { type: 'error', code: 'SELF_REACTION', message: 'cannot send reaction to yourself' })
-        return
-      }
-
-      const targetClient = room.clients.get(toClientId)
-      client.updatedAt = now()
-      sendJSON(targetClient.ws, {
-        type: 'reaction',
-        from_client_id: fromClientId,
-        from_nickname: client.nickname,
-        to_client_id: toClientId,
-        emoji,
-        ts: Math.floor(now() / 1000),
-      })
-      sendJSON(ws, { type: 'reaction_ack', ts: Math.floor(now() / 1000) })
-      return
-    }
-
     if (payload.type === 'push_stats') {
       if (!payload.today || typeof payload.today !== 'object') {
         sendJSON(ws, { type: 'error', code: 'BAD_STATS', message: 'today is required' })
@@ -245,7 +212,11 @@ wss.on('connection', (ws, req) => {
   })
 
   ws.on('close', (code, reason) => { console.log('[ws] client', clientId, 'disconnected code=', code); removeClient(client) })
-  ws.on('error', (err) => { console.log('[ws] client', clientId, 'error:', err.message); removeClient(client) })
+  ws.on('error', (err) => {
+    console.log('[ws] client', clientId, 'error:', err.message)
+    // error is usually followed by close; removeClient is idempotent so safe to call again
+    removeClient(client)
+  })
 })
 
 setInterval(() => {
@@ -254,6 +225,11 @@ setInterval(() => {
     for (const client of room.clients.values()) {
       if (client.updatedAt < timeoutThreshold) {
         console.log('[cleanup] removing client', client.clientId, 'from room', client.roomId)
+        try {
+          client.ws.close(4001, 'heartbeat timeout')
+        } catch {
+          // ignore
+        }
         removeClient(client)
       }
     }
