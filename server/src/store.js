@@ -1,12 +1,18 @@
+import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
 
-const EMPTY_STATE = () => ({
-  version: 1,
-  devices: {},
-  relationships: {},
-})
+function EMPTY_STATE() {
+  return {
+    version: 1,
+    devices: {},
+    relationships: {},
+  }
+}
+const DEFAULT_FLUSH_DELAY_MS = 500
+const RETRY_FLUSH_DELAY_MS = 5_000
 
 function unique(values) {
   return [...new Set(values)].sort()
@@ -27,9 +33,23 @@ function relationshipFor(state, deviceId) {
 }
 
 export class RelationshipStore {
-  constructor(filePath, { clock = Date.now } = {}) {
+  #closed = false
+  #directoryPromise
+  #flushChain = Promise.resolve()
+  #flushTimer
+  #persistedRevision = 0
+  #revision = 0
+
+  constructor(filePath, {
+    clock = Date.now,
+    flushDelayMs = DEFAULT_FLUSH_DELAY_MS,
+    onPersistenceError,
+  } = {}) {
     this.filePath = filePath
     this.clock = clock
+    this.flushDelayMs = flushDelayMs
+    this.onPersistenceError = onPersistenceError
+    this.lastPersistenceError = null
     this.state = this.#load()
   }
 
@@ -42,20 +62,97 @@ export class RelationshipStore {
         throw new Error('unsupported relationship store structure')
       }
       return value
-    }
-    catch (error) {
+    } catch (error) {
       if (error?.code === 'ENOENT') return EMPTY_STATE()
       throw new Error(`无法读取关系数据库: ${error.message}`)
     }
   }
 
-  #persist() {
-    if (!this.filePath) return
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
+  #markDirty() {
+    this.#revision += 1
+    this.#scheduleFlush(this.flushDelayMs)
+  }
+
+  #scheduleFlush(delay) {
+    if (!this.filePath || this.#closed || this.#flushTimer) return
+    this.#flushTimer = setTimeout(() => {
+      this.#flushTimer = undefined
+      void this.flush().catch((error) => {
+        this.onPersistenceError?.(error)
+      })
+    }, delay)
+    this.#flushTimer.unref?.()
+  }
+
+  #ensureDirectory() {
+    if (!this.#directoryPromise) {
+      this.#directoryPromise = fs.promises
+        .mkdir(path.dirname(this.filePath), { recursive: true })
+        .catch((error) => {
+          this.#directoryPromise = undefined
+          throw error
+        })
+    }
+    return this.#directoryPromise
+  }
+
+  async #atomicWrite(payload) {
     const temporary = `${this.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`
-    const payload = `${JSON.stringify(this.state, null, 2)}\n`
-    fs.writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600 })
-    fs.renameSync(temporary, this.filePath)
+    await this.#ensureDirectory()
+    let handle
+    try {
+      handle = await fs.promises.open(temporary, 'wx', 0o600)
+      await handle.writeFile(payload, 'utf8')
+      await handle.sync()
+      await handle.close()
+      handle = undefined
+      await fs.promises.rename(temporary, this.filePath)
+    } catch (error) {
+      await handle?.close().catch(() => {})
+      await fs.promises.unlink(temporary).catch(() => {})
+      throw error
+    }
+  }
+
+  async #flushThrough(targetRevision) {
+    if (this.#persistedRevision >= targetRevision) return
+    const snapshotRevision = this.#revision
+    const payload = `${JSON.stringify(this.state)}\n`
+    await this.#atomicWrite(payload)
+    this.#persistedRevision = snapshotRevision
+    this.lastPersistenceError = null
+    if (snapshotRevision < targetRevision) {
+      await this.#flushThrough(targetRevision)
+    }
+  }
+
+  async flush({ scheduleRetry = true } = {}) {
+    if (!this.filePath) return
+    if (this.#flushTimer) {
+      clearTimeout(this.#flushTimer)
+      this.#flushTimer = undefined
+    }
+
+    const targetRevision = this.#revision
+    const run = () => this.#flushThrough(targetRevision)
+    const operation = this.#flushChain.then(run, run)
+    this.#flushChain = operation.catch(() => {})
+    try {
+      await operation
+    } catch (error) {
+      this.lastPersistenceError = error
+      if (scheduleRetry) this.#scheduleFlush(Math.max(RETRY_FLUSH_DELAY_MS, this.flushDelayMs))
+      throw error
+    }
+  }
+
+  async close() {
+    if (this.#flushTimer) {
+      clearTimeout(this.#flushTimer)
+      this.#flushTimer = undefined
+    }
+    await this.flush({ scheduleRetry: false })
+    this.#closed = true
   }
 
   registerDevice(deviceId, publicKey, nickname) {
@@ -72,20 +169,25 @@ export class RelationshipStore {
     if (existing && existing.publicKey !== publicKey) {
       throw new Error('设备身份与已登记公钥不一致')
     }
+    const now = this.clock()
+    let changed = false
     if (!existing) {
       this.state.devices[deviceId] = {
         publicKey,
         nickname,
-        createdAt: this.clock(),
-        lastSeenAt: this.clock(),
+        createdAt: now,
+        lastSeenAt: now,
+      }
+      changed = true
+    } else {
+      existing.lastSeenAt = now
+      if (existing.nickname !== nickname) {
+        existing.nickname = nickname
+        changed = true
       }
     }
-    else {
-      existing.nickname = nickname
-      existing.lastSeenAt = this.clock()
-    }
     relationshipFor(this.state, deviceId)
-    this.#persist()
+    if (changed) this.#markDirty()
     return this.state.devices[deviceId]
   }
 
@@ -112,12 +214,18 @@ export class RelationshipStore {
     if (!left || !right || left === right || this.isBlocked(left, right)) return false
     const leftRelationship = relationshipFor(this.state, left)
     const rightRelationship = relationshipFor(this.state, right)
-    const changed = !leftRelationship.friends.includes(right) || !rightRelationship.friends.includes(left)
-    leftRelationship.friends = unique([...leftRelationship.friends, right])
-    rightRelationship.friends = unique([...rightRelationship.friends, left])
-    this.#removeInvites(leftRelationship, right)
-    this.#removeInvites(rightRelationship, left)
-    if (changed) this.#persist()
+    let changed = false
+    if (!leftRelationship.friends.includes(right)) {
+      leftRelationship.friends = unique([...leftRelationship.friends, right])
+      changed = true
+    }
+    if (!rightRelationship.friends.includes(left)) {
+      rightRelationship.friends = unique([...rightRelationship.friends, left])
+      changed = true
+    }
+    changed = this.#removeInvites(leftRelationship, right) || changed
+    changed = this.#removeInvites(rightRelationship, left) || changed
+    if (changed) this.#markDirty()
     return changed
   }
 
@@ -128,10 +236,10 @@ export class RelationshipStore {
     if (this.areFriends(from, to)) return false
     const source = relationshipFor(this.state, from)
     const target = relationshipFor(this.state, to)
-    if (!source.outgoingInvites.includes(to)) {
+    if (!source.outgoingInvites.includes(to) || !target.incomingInvites.includes(from)) {
       source.outgoingInvites = unique([...source.outgoingInvites, to])
       target.incomingInvites = unique([...target.incomingInvites, from])
-      this.#persist()
+      this.#markDirty()
       return true
     }
     return false
@@ -150,10 +258,10 @@ export class RelationshipStore {
   removeFriend(left, right) {
     const leftRelationship = relationshipFor(this.state, left)
     const rightRelationship = relationshipFor(this.state, right)
-    const changed = leftRelationship.friends.includes(right) || rightRelationship.friends.includes(left)
-    leftRelationship.friends = leftRelationship.friends.filter(value => value !== right)
-    rightRelationship.friends = rightRelationship.friends.filter(value => value !== left)
-    if (changed) this.#persist()
+    let changed = this.#removeFriendship(leftRelationship, rightRelationship, left, right)
+    changed = this.#removeInvites(leftRelationship, right) || changed
+    changed = this.#removeInvites(rightRelationship, left) || changed
+    if (changed) this.#markDirty()
     return changed
   }
 
@@ -161,11 +269,15 @@ export class RelationshipStore {
     if (actor === target) throw new Error('不能拉黑自己的设备')
     const actorRelationship = relationshipFor(this.state, actor)
     const targetRelationship = relationshipFor(this.state, target)
-    actorRelationship.blocked = unique([...actorRelationship.blocked, target])
-    this.#removeFriendship(actorRelationship, targetRelationship, target, actor)
-    this.#removeInvites(actorRelationship, target)
-    this.#removeInvites(targetRelationship, actor)
-    this.#persist()
+    let changed = false
+    if (!actorRelationship.blocked.includes(target)) {
+      actorRelationship.blocked = unique([...actorRelationship.blocked, target])
+      changed = true
+    }
+    changed = this.#removeFriendship(actorRelationship, targetRelationship, target, actor) || changed
+    changed = this.#removeInvites(actorRelationship, target) || changed
+    changed = this.#removeInvites(targetRelationship, actor) || changed
+    if (changed) this.#markDirty()
     return this.relationship(actor)
   }
 
@@ -174,17 +286,23 @@ export class RelationshipStore {
     const next = actorRelationship.blocked.filter(value => value !== target)
     const changed = next.length !== actorRelationship.blocked.length
     actorRelationship.blocked = next
-    if (changed) this.#persist()
+    if (changed) this.#markDirty()
     return actorRelationship
   }
 
   #removeFriendship(leftRelationship, rightRelationship, left, right) {
+    const changed = leftRelationship.friends.includes(right)
+      || rightRelationship.friends.includes(left)
     leftRelationship.friends = leftRelationship.friends.filter(value => value !== right)
     rightRelationship.friends = rightRelationship.friends.filter(value => value !== left)
+    return changed
   }
 
   #removeInvites(relationship, other) {
+    const changed = relationship.incomingInvites.includes(other)
+      || relationship.outgoingInvites.includes(other)
     relationship.incomingInvites = relationship.incomingInvites.filter(value => value !== other)
     relationship.outgoingInvites = relationship.outgoingInvites.filter(value => value !== other)
+    return changed
   }
 }

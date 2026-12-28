@@ -1,5 +1,8 @@
+import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import http from 'node:http'
+import net from 'node:net'
+import process from 'node:process'
 import { WebSocketServer } from 'ws'
 
 import { RelationshipStore } from './store.js'
@@ -7,6 +10,8 @@ import { RelationshipStore } from './store.js'
 const AUTH_DEADLINE_MS = 15_000
 const AUTH_FAILURE_LIMIT = 8
 const AUTH_BAN_MS = 5 * 60_000
+const AUTH_FAILURE_RETENTION_MS = 10 * 60_000
+const CONNECTION_BUCKET_RETENTION_MS = 10 * 60_000
 const MAX_VIOLATIONS = 5
 const MAX_STAT_VALUE = 1_000_000_000_000
 const EMPTY_STATS = () => ({ key_presses: 0, mouse_clicks: 0, active_sec: 0 })
@@ -19,8 +24,11 @@ export const DEFAULT_LIMITS = Object.freeze({
   messageBurst: 30,
   connectionsPerMinute: 30,
   connectionBurst: 30,
+  maxConnections: 10_000,
+  maxPendingConnections: 500,
   clientTimeoutMs: 30_000,
   cleanupIntervalMs: 10_000,
+  maxBufferedBytes: 1024 * 1024,
 })
 
 export class TokenBucket {
@@ -86,11 +94,19 @@ function deviceFingerprint(publicKeyBytes) {
   return crypto.createHash('sha256').update(publicKeyBytes).digest('hex')
 }
 
+function hasControlCharacter(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code <= 0x1F || code === 0x7F) return true
+  }
+  return false
+}
+
 function validText(value, maxCharacters, { allowEmpty = false } = {}) {
   if (typeof value !== 'string') return false
   if (!allowEmpty && value.length === 0) return false
   if (value.length > maxCharacters) return false
-  return !/[\u0000-\u001F\u007F]/.test(value)
+  return !hasControlCharacter(value)
 }
 
 function validIdentifier(value, maxLength = 128) {
@@ -99,7 +115,7 @@ function validIdentifier(value, maxLength = 128) {
 
 function validEmoji(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 64) return false
-  if (/[\u0000-\u001F\u007F]/.test(value)) return false
+  if (hasControlCharacter(value)) return false
   const length = Array.from(value).length
   return length > 0 && length <= 16
 }
@@ -117,20 +133,50 @@ function parseStats(value) {
   return result
 }
 
-function requestIsTls(req) {
-  if (req.socket?.encrypted) return true
-  const forwarded = req.headers['x-forwarded-proto']
-  if (typeof forwarded !== 'string') return false
-  return forwarded.split(',')[0].trim().toLowerCase() === 'https'
+export function resolveClientIp(request, trustProxyHops = 0) {
+  const socketIp = request.socket?.remoteAddress ?? 'unknown'
+  if (!Number.isInteger(trustProxyHops) || trustProxyHops <= 0) return socketIp
+
+  const forwarded = request.headers?.['x-forwarded-for']
+  if (typeof forwarded !== 'string') return socketIp
+  const addresses = forwarded.split(',').map(value => value.trim())
+  const candidate = addresses[addresses.length - trustProxyHops]
+  return candidate && net.isIP(candidate) > 0 ? candidate : socketIp
 }
 
-function safeSend(ws, message) {
+function requestIsTls(req, trustProxy = false) {
+  if (req.socket?.encrypted) return true
+  if (!trustProxy) return false
+  const forwarded = req.headers['x-forwarded-proto']
+  if (typeof forwarded !== 'string') return false
+  const protocols = forwarded.split(',')
+  return protocols[protocols.length - 1].trim().toLowerCase() === 'https'
+}
+
+function sendSerialized(ws, payload) {
   if (ws.readyState !== ws.OPEN) return false
   try {
-    ws.send(JSON.stringify(message))
+    const bufferedBytes = Number(ws.bufferedAmount) || 0
+    if (
+      Number.isFinite(ws.maxBufferedBytes)
+      && ws.maxBufferedBytes > 0
+      && bufferedBytes + Buffer.byteLength(payload) > ws.maxBufferedBytes
+    ) {
+      ws.terminate()
+      return false
+    }
+    ws.send(payload)
     return true
+  } catch {
+    return false
   }
-  catch {
+}
+
+export function safeSend(ws, message) {
+  if (ws.readyState !== ws.OPEN) return false
+  try {
+    return sendSerialized(ws, JSON.stringify(message))
+  } catch {
     return false
   }
 }
@@ -142,8 +188,7 @@ function closeSocket(ws, code, reason) {
   }
   try {
     ws.close(code, reason)
-  }
-  catch {
+  } catch {
     ws.terminate()
   }
 }
@@ -154,22 +199,37 @@ export class RelayServer {
     this.clock = options.clock ?? Date.now
     this.requireTls = options.requireTls ?? false
     this.quiet = options.quiet ?? true
-    this.store = new RelationshipStore(options.dataFile, { clock: this.clock })
+    this.trustProxyHops = Number.isInteger(options.trustProxyHops) && options.trustProxyHops > 0
+      ? options.trustProxyHops
+      : 0
+    this.store = new RelationshipStore(options.dataFile, {
+      clock: this.clock,
+      flushDelayMs: options.persistenceDelayMs,
+      onPersistenceError: error => this.#log('relationship persistence failed', error.message),
+    })
     this.rooms = new Map()
     this.sessions = new Set()
+    this.sessionsByDevice = new Map()
+    this.authenticatedSessions = 0
     this.connectionsByIp = new Map()
     this.authFailures = new Map()
 
     this.httpServer = http.createServer((request, response) => {
-      const host = request.headers.host || 'localhost'
-      const url = new URL(request.url || '/', `http://${host}`)
+      let url
+      try {
+        url = new URL(request.url || '/', 'http://localhost')
+      } catch {
+        response.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+        response.end('bad request')
+        return
+      }
       if (url.pathname === '/health') {
         response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
         response.end(JSON.stringify({
           ok: true,
           protocol: 2,
           rooms: this.rooms.size,
-          clients: [...this.sessions].filter(session => session.authenticated).length,
+          clients: this.authenticatedSessions,
         }))
         return
       }
@@ -182,8 +242,17 @@ export class RelayServer {
       path: '/ws',
       maxPayload: this.limits.maxPayloadBytes,
       verifyClient: (info, done) => {
-        if (this.requireTls && !requestIsTls(info.req)) {
+        if (this.requireTls && !requestIsTls(info.req, this.trustProxyHops > 0)) {
           done(false, 426, 'TLS required')
+          return
+        }
+        if (this.sessions.size >= this.limits.maxConnections) {
+          done(false, 503, 'Connection limit reached')
+          return
+        }
+        const pendingConnections = this.sessions.size - this.authenticatedSessions
+        if (pendingConnections >= this.limits.maxPendingConnections) {
+          done(false, 503, 'Pending connection limit reached')
           return
         }
         done(true)
@@ -200,7 +269,7 @@ export class RelayServer {
 
   listen(port = 0, host = '127.0.0.1') {
     return new Promise((resolve, reject) => {
-      const onError = (error) => reject(error)
+      const onError = error => reject(error)
       this.httpServer.once('error', onError)
       this.httpServer.listen(port, host, () => {
         this.httpServer.off('error', onError)
@@ -221,14 +290,16 @@ export class RelayServer {
     if (this.httpServer.listening) {
       await new Promise(resolve => this.httpServer.close(() => resolve()))
     }
+    await this.store.close()
   }
 
   #log(...values) {
-    if (!this.quiet) console.log('[relay]', ...values)
+    if (!this.quiet) process.stdout.write(`[relay] ${values.join(' ')}\n`)
   }
 
   #acceptSocket(ws, request) {
-    const ip = request.socket.remoteAddress ?? 'unknown'
+    const ip = resolveClientIp(request, this.trustProxyHops)
+    ws.maxBufferedBytes = this.limits.maxBufferedBytes
     const banUntil = this.authFailures.get(ip)?.banUntil ?? 0
     if (banUntil > this.clock()) {
       safeSend(ws, { type: 'error', code: 'RATE_LIMITED', message: '认证失败次数过多，请稍后再试' })
@@ -270,6 +341,7 @@ export class RelayServer {
       challengeExpiresAt: 0,
       violations: 0,
       authTimer: null,
+      joinedRoom: false,
       bucket: new TokenBucket(
         this.limits.messageBurst,
         this.limits.messagesPerSecond,
@@ -284,11 +356,9 @@ export class RelayServer {
 
     if (version === '2') {
       this.#beginV2(session)
-    }
-    else if (url.searchParams.has('roomId') || url.searchParams.has('roomSecret')) {
+    } else if (url.searchParams.has('roomId') || url.searchParams.has('roomSecret')) {
       this.#joinLegacy(session, url)
-    }
-    else {
+    } else {
       this.#protocolError(session, 'VERSION_REQUIRED', '必须声明协议版本 v=2，或使用旧版房间参数', true)
     }
   }
@@ -323,8 +393,7 @@ export class RelayServer {
     let room
     try {
       room = this.#getOrCreateRoom(roomId, roomSecret)
-    }
-    catch (error) {
+    } catch (error) {
       this.#protocolError(session, 'JOIN_FAILED', error.message, true)
       return
     }
@@ -385,8 +454,7 @@ export class RelayServer {
     try {
       publicKeyBytes = decodeBase64url(payload.publicKey)
       signature = decodeBase64url(payload.signature)
-    }
-    catch {
+    } catch {
       this.#authenticationFailed(session, '公钥或签名格式无效')
       return
     }
@@ -420,8 +488,7 @@ export class RelayServer {
         nickname: payload.nickname,
       })
       verified = crypto.verify(null, Buffer.from(canonical, 'utf8'), publicKey, signature)
-    }
-    catch {
+    } catch {
       verified = false
     }
     if (!verified) {
@@ -431,8 +498,7 @@ export class RelayServer {
 
     try {
       this.store.registerDevice(payload.deviceId, payload.publicKey, payload.nickname)
-    }
-    catch (error) {
+    } catch (error) {
       this.#authenticationFailed(session, error.message)
       return
     }
@@ -440,8 +506,7 @@ export class RelayServer {
     let room
     try {
       room = this.#getOrCreateRoom(payload.roomId, payload.roomSecret)
-    }
-    catch (error) {
+    } catch (error) {
       this.#authenticationFailed(session, error.message)
       return
     }
@@ -498,8 +563,9 @@ export class RelayServer {
   }
 
   #authenticationFailed(session, message) {
-    const failures = this.authFailures.get(session.ip) ?? { count: 0, banUntil: 0 }
+    const failures = this.authFailures.get(session.ip) ?? { count: 0, banUntil: 0, lastFailureAt: 0 }
     failures.count++
+    failures.lastFailureAt = this.clock()
     if (failures.count >= AUTH_FAILURE_LIMIT) {
       failures.banUntil = this.clock() + AUTH_BAN_MS
       failures.count = 0
@@ -514,6 +580,7 @@ export class RelayServer {
     if (!room) {
       if (this.rooms.size >= this.limits.maxRooms) throw new Error('服务器房间数量已达上限')
       room = {
+        id: roomId,
         secret: roomSecret,
         secretDigest: crypto.createHash('sha256').update(roomSecret).digest(),
         clients: new Map(),
@@ -533,19 +600,33 @@ export class RelayServer {
     session.clientId = clientId
     session.deviceId = identityVerified ? clientId : null
     session.nickname = nickname
-    session.roomId = room.clients.size === 0 ? this.#roomIdFor(room) : this.#roomIdFor(room)
+    session.roomId = room.id
     session.identityVerified = identityVerified
     session.connectedAt = this.clock()
     session.updatedAt = this.clock()
     session.room = room
+    session.joinedRoom = true
+    this.authenticatedSessions += 1
     room.clients.set(clientId, session)
+    if (identityVerified) this.#trackDeviceSession(session)
   }
 
-  #roomIdFor(targetRoom) {
-    for (const [roomId, room] of this.rooms) {
-      if (room === targetRoom) return roomId
+  #trackDeviceSession(session) {
+    if (!session.deviceId) return
+    let deviceSessions = this.sessionsByDevice.get(session.deviceId)
+    if (!deviceSessions) {
+      deviceSessions = new Set()
+      this.sessionsByDevice.set(session.deviceId, deviceSessions)
     }
-    return ''
+    deviceSessions.add(session)
+  }
+
+  #untrackDeviceSession(session) {
+    if (!session.deviceId) return
+    const deviceSessions = this.sessionsByDevice.get(session.deviceId)
+    if (!deviceSessions) return
+    deviceSessions.delete(session)
+    if (deviceSessions.size === 0) this.sessionsByDevice.delete(session.deviceId)
   }
 
   #onMessage(session, raw) {
@@ -558,8 +639,7 @@ export class RelayServer {
     let payload
     try {
       payload = JSON.parse(raw.toString('utf8'))
-    }
-    catch {
+    } catch {
       this.#protocolError(session, 'BAD_JSON', '消息不是有效 JSON')
       return
     }
@@ -600,7 +680,7 @@ export class RelayServer {
       case 'friend_remove':
       case 'block_device':
       case 'unblock_device':
-        this.#handleRelationship(session, payload)
+        void this.#handleRelationship(session, payload)
         break
       default:
         this.#protocolError(session, 'UNKNOWN_TYPE', `不支持的消息类型: ${payload.type}`)
@@ -683,7 +763,7 @@ export class RelayServer {
     safeSend(session.ws, { type: 'reaction_ack', ts: Math.floor(this.clock() / 1000) })
   }
 
-  #handleRelationship(session, payload) {
+  async #handleRelationship(session, payload) {
     if (!session.identityVerified || !session.deviceId) {
       safeSend(session.ws, {
         type: 'error',
@@ -723,24 +803,24 @@ export class RelayServer {
           notify = [actor]
           break
       }
+      await this.store.flush()
       for (const deviceId of new Set(notify)) {
         this.#notifyRelationship(deviceId)
       }
       safeSend(session.ws, { type: 'relationship_ack', action: payload.type })
-    }
-    catch (error) {
+    } catch (error) {
       safeSend(session.ws, { type: 'error', code: 'RELATIONSHIP_FAILED', message: error.message })
     }
   }
 
   #notifyRelationship(deviceId) {
-    for (const session of this.sessions) {
-      if (session.authenticated && session.deviceId === deviceId) {
-        safeSend(session.ws, {
-          type: 'friends_update',
-          relationship: this.store.relationship(deviceId),
-        })
-      }
+    const deviceSessions = this.sessionsByDevice.get(deviceId)
+    if (!deviceSessions) return
+    for (const session of deviceSessions) {
+      safeSend(session.ws, {
+        type: 'friends_update',
+        relationship: this.store.relationship(deviceId),
+      })
     }
   }
 
@@ -756,76 +836,97 @@ export class RelayServer {
     const room = this.rooms.get(roomId)
     if (!room) return
     const now = this.clock()
+    const clients = [...room.clients.values()]
+    const peersByClient = new Map(clients.map(client => [
+      client,
+      JSON.stringify({
+        clientId: client.clientId,
+        deviceId: client.deviceId,
+        nickname: client.nickname,
+        identityVerified: client.identityVerified,
+        online: now - client.updatedAt <= this.limits.clientTimeoutMs,
+        today: client.lastStats?.today ?? EMPTY_STATS(),
+        lastSeenAt: Math.floor(client.updatedAt / 1000),
+        connectedAt: Math.floor(client.connectedAt / 1000),
+      }),
+    ]))
+    const roomIdJson = JSON.stringify(roomId)
+    const timestamp = Math.floor(now / 1000)
+    const blockedPeers = new Map()
+    for (let leftIndex = 0; leftIndex < clients.length; leftIndex += 1) {
+      const left = clients[leftIndex]
+      if (!left.deviceId) continue
+      for (let rightIndex = leftIndex + 1; rightIndex < clients.length; rightIndex += 1) {
+        const right = clients[rightIndex]
+        if (!right.deviceId || !this.store.isBlocked(left.deviceId, right.deviceId)) continue
+        if (!blockedPeers.has(left.deviceId)) blockedPeers.set(left.deviceId, new Set())
+        if (!blockedPeers.has(right.deviceId)) blockedPeers.set(right.deviceId, new Set())
+        blockedPeers.get(left.deviceId).add(right)
+        blockedPeers.get(right.deviceId).add(left)
+      }
+    }
     for (const recipient of room.clients.values()) {
-      const peers = [...room.clients.values()]
-        .filter(client => client !== recipient)
-        .filter(client => !(
-          recipient.deviceId
-          && client.deviceId
-          && this.store.isBlocked(recipient.deviceId, client.deviceId)
-        ))
-        .map(client => ({
-          clientId: client.clientId,
-          deviceId: client.deviceId,
-          nickname: client.nickname,
-          identityVerified: client.identityVerified,
-          online: now - client.updatedAt <= this.limits.clientTimeoutMs,
-          today: client.lastStats?.today ?? EMPTY_STATS(),
-          lastSeenAt: Math.floor(client.updatedAt / 1000),
-          connectedAt: Math.floor(client.connectedAt / 1000),
-        }))
-      safeSend(recipient.ws, {
-        type: 'peers_update',
-        version: recipient.version,
-        roomId,
-        peers,
-        ts: Math.floor(now / 1000),
-      })
+      const blocked = blockedPeers.get(recipient.deviceId)
+      const peers = []
+      for (const client of clients) {
+        if (client === recipient || blocked?.has(client)) continue
+        peers.push(peersByClient.get(client))
+      }
+      sendSerialized(
+        recipient.ws,
+        `{"type":"peers_update","version":${recipient.version},"roomId":${roomIdJson},"peers":[${peers.join(',')}],"ts":${timestamp}}`,
+      )
     }
   }
 
-  #removeSession(session) {
+  #removeSession(session, { broadcast = true } = {}) {
+    clearTimeout(session.authTimer)
+    this.#untrackDeviceSession(session)
+    if (session.joinedRoom) {
+      this.authenticatedSessions -= 1
+      session.joinedRoom = false
+    }
     if (!session.room || !session.clientId) {
       this.sessions.delete(session)
-      clearTimeout(session.authTimer)
       return
     }
     const room = session.room
     if (room.clients.get(session.clientId) === session) {
       room.clients.delete(session.clientId)
       if (room.clients.size === 0) {
-        for (const [roomId, candidate] of this.rooms) {
-          if (candidate === room) {
-            this.rooms.delete(roomId)
-            break
-          }
-        }
-      }
-      else {
-        const roomId = this.#roomIdFor(room)
-        if (roomId) this.#broadcastRoom(roomId)
+        this.rooms.delete(room.id)
+      } else if (broadcast) {
+        this.#broadcastRoom(room.id)
       }
     }
     this.sessions.delete(session)
-    clearTimeout(session.authTimer)
+    return room
   }
 
   #cleanup() {
     const threshold = this.clock() - this.limits.clientTimeoutMs
+    const affectedRooms = new Set()
     for (const session of [...this.sessions]) {
       if (session.updatedAt < threshold) {
         safeSend(session.ws, { type: 'error', code: 'HEARTBEAT_TIMEOUT', message: '连接心跳超时' })
         closeSocket(session.ws, 4001, 'heartbeat timeout')
-        this.#removeSession(session)
+        const room = this.#removeSession(session, { broadcast: false })
+        if (room && this.rooms.get(room.id) === room && room.clients.size > 0) {
+          affectedRooms.add(room)
+        }
       }
     }
+    for (const room of affectedRooms) this.#broadcastRoom(room.id)
     for (const [ip, bucket] of this.connectionsByIp) {
-      if (this.clock() - bucket.updatedAt > 10 * 60_000) {
+      if (this.clock() - bucket.updatedAt > CONNECTION_BUCKET_RETENTION_MS) {
         this.connectionsByIp.delete(ip)
       }
     }
     for (const [ip, failures] of this.authFailures) {
-      if (failures.banUntil && failures.banUntil < this.clock()) {
+      const banExpired = failures.banUntil > 0 && failures.banUntil < this.clock()
+      const failuresExpired = failures.banUntil === 0
+        && this.clock() - failures.lastFailureAt > AUTH_FAILURE_RETENTION_MS
+      if (banExpired || failuresExpired) {
         this.authFailures.delete(ip)
       }
     }

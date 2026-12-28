@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+// eslint-disable-next-line test/no-import-node-test
 import test from 'node:test'
-
 import { WebSocket } from 'ws'
 
 import {
   authCanonical,
   createRelayServer,
+  resolveClientIp,
+  safeSend,
   TokenBucket,
 } from '../src/relay.js'
 import { RelationshipStore } from '../src/store.js'
@@ -26,8 +30,7 @@ class MessageClient {
         const [waiter] = this.waiters.splice(waiterIndex, 1)
         clearTimeout(waiter.timer)
         waiter.resolve(message)
-      }
-      else {
+      } else {
         this.queue.push(message)
       }
     })
@@ -68,8 +71,8 @@ function createIdentity() {
   }
 }
 
-async function openSocket(url) {
-  const socket = new WebSocket(url)
+async function openSocket(url, options) {
+  const socket = new WebSocket(url, options)
   const client = new MessageClient(socket)
   await new Promise((resolve, reject) => {
     socket.once('open', resolve)
@@ -123,6 +126,45 @@ test('token bucket enforces burst and refills over time', () => {
   now = 1_000
   assert.equal(bucket.take(), true)
   assert.equal(bucket.take(), false)
+})
+
+test('outbound messages terminate a slow client before its buffer exceeds the limit', () => {
+  const socket = {
+    OPEN: 1,
+    bufferedAmount: 1020,
+    maxBufferedBytes: 1024,
+    readyState: 1,
+    sent: 0,
+    terminated: false,
+    send() {
+      this.sent += 1
+    },
+    terminate() {
+      this.terminated = true
+    },
+  }
+  assert.equal(safeSend(socket, { type: 'test', value: 'oversized' }), false)
+  assert.equal(socket.sent, 0)
+  assert.equal(socket.terminated, true)
+
+  socket.bufferedAmount = 0
+  socket.terminated = false
+  assert.equal(safeSend(socket, { type: 'test' }), true)
+  assert.equal(socket.sent, 1)
+})
+
+test('forwarded client addresses require an explicitly trusted proxy hop count', () => {
+  const request = {
+    headers: { 'x-forwarded-for': '203.0.113.99, 198.51.100.4, 192.0.2.10' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }
+  assert.equal(resolveClientIp(request, 0), '127.0.0.1')
+  assert.equal(resolveClientIp(request, 1), '192.0.2.10')
+  assert.equal(resolveClientIp(request, 2), '198.51.100.4')
+  assert.equal(resolveClientIp({
+    headers: { 'x-forwarded-for': 'not-an-ip' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, 1), '127.0.0.1')
 })
 
 test('canonical v2 authentication payload is fixed for cross-language verification', () => {
@@ -377,13 +419,182 @@ test('TLS-required mode rejects a plaintext WebSocket upgrade', async (t) => {
   await server.listen(0)
   t.after(() => server.close())
   const { port } = server.address()
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?v=2`)
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?v=2`, {
+    headers: { 'X-Forwarded-Proto': 'https' },
+  })
   const response = await new Promise((resolve, reject) => {
     socket.once('unexpected-response', (_request, value) => resolve(value))
     socket.once('error', reject)
   })
   assert.equal(response.statusCode, 426)
   socket.terminate()
+})
+
+test('TLS-required mode accepts forwarded HTTPS from a configured trusted proxy', async (t) => {
+  const server = createRelayServer({ quiet: true, requireTls: true, trustProxyHops: 1 })
+  await server.listen(0)
+  t.after(() => server.close())
+  const { port } = server.address()
+  const connected = await openSocket(`ws://127.0.0.1:${port}/ws?v=2`, {
+    headers: { 'X-Forwarded-Proto': 'https' },
+  })
+  t.after(() => connected.socket.terminate())
+  const challenge = await connected.client.next('challenge')
+  assert.equal(challenge.version, 2)
+
+  const spoofedScheme = new WebSocket(`ws://127.0.0.1:${port}/ws?v=2`, {
+    headers: { 'X-Forwarded-Proto': 'https, http' },
+  })
+  const response = await new Promise((resolve, reject) => {
+    spoofedScheme.once('unexpected-response', (_request, value) => resolve(value))
+    spoofedScheme.once('error', reject)
+  })
+  assert.equal(response.statusCode, 426)
+  spoofedScheme.terminate()
+})
+
+test('trusted reverse proxy addresses receive independent connection limits', async (t) => {
+  const server = createRelayServer({
+    quiet: true,
+    trustProxyHops: 1,
+    limits: { connectionBurst: 1, connectionsPerMinute: 1 },
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const { port } = server.address()
+  const url = `ws://127.0.0.1:${port}/ws?v=2`
+  const first = await openSocket(url, { headers: { 'X-Forwarded-For': '203.0.113.10' } })
+  const second = await openSocket(url, { headers: { 'X-Forwarded-For': '203.0.113.20' } })
+  t.after(() => {
+    first.socket.terminate()
+    second.socket.terminate()
+  })
+  await first.client.next('challenge')
+  await second.client.next('challenge')
+
+  const third = await openSocket(url, { headers: { 'X-Forwarded-For': '203.0.113.20' } })
+  const thirdClose = waitForClose(third.socket)
+  const error = await third.client.next('error')
+  assert.equal(error.code, 'RATE_LIMITED')
+  assert.equal((await thirdClose).code, 4429)
+})
+
+test('connection limits reject excess total and unauthenticated connections', async (t) => {
+  const rejectedStatus = socket => new Promise((resolve, reject) => {
+    socket.once('unexpected-response', (_request, response) => resolve(response.statusCode))
+    socket.once('error', reject)
+  })
+
+  const pendingServer = createRelayServer({
+    quiet: true,
+    limits: { maxConnections: 4, maxPendingConnections: 1 },
+  })
+  await pendingServer.listen(0)
+  t.after(() => pendingServer.close())
+  const pendingUrl = `ws://127.0.0.1:${pendingServer.address().port}/ws?v=2`
+  const pending = await openSocket(pendingUrl)
+  t.after(() => pending.socket.terminate())
+  await pending.client.next('challenge')
+
+  const rejectedPending = new WebSocket(pendingUrl)
+  assert.equal(await rejectedStatus(rejectedPending), 503)
+  rejectedPending.terminate()
+
+  const totalServer = createRelayServer({
+    quiet: true,
+    limits: { maxConnections: 1, maxPendingConnections: 1 },
+  })
+  await totalServer.listen(0)
+  t.after(() => totalServer.close())
+  const totalUrl = `ws://127.0.0.1:${totalServer.address().port}/ws?v=2`
+  const connected = await openSocket(totalUrl)
+  t.after(() => connected.socket.terminate())
+  await connected.client.next('challenge')
+
+  const rejectedTotal = new WebSocket(totalUrl)
+  assert.equal(await rejectedStatus(rejectedTotal), 503)
+  rejectedTotal.terminate()
+})
+
+test('health counts and device indexes remain consistent across reconnect and disconnect', async (t) => {
+  const server = createRelayServer({ quiet: true })
+  await server.listen(0)
+  t.after(() => server.close())
+  const { port } = server.address()
+  const baseUrl = `ws://127.0.0.1:${port}`
+  const identity = createIdentity()
+  const health = () => new Promise((resolve, reject) => {
+    const request = http.get({
+      agent: false,
+      host: '127.0.0.1',
+      path: '/health',
+      port,
+    }, (response) => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => {
+        body += chunk
+      })
+      response.on('end', () => resolve(JSON.parse(body)))
+    })
+    request.once('error', reject)
+  })
+  const waitFor = async (condition) => {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (await condition()) return
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    throw new Error('timed out waiting for relay state')
+  }
+
+  const first = await authenticate(baseUrl, identity, 'replace-room', 'secret', 'Alice')
+  assert.equal((await health()).clients, 1)
+  assert.equal(server.sessionsByDevice.get(identity.deviceId).size, 1)
+
+  const replacedClose = waitForClose(first.socket)
+  const replacement = await authenticate(baseUrl, identity, 'replace-room', 'secret', 'Alice')
+  t.after(() => replacement.socket.terminate())
+  await replacedClose
+  await waitFor(async () => (await health()).clients === 1)
+  const deviceSessions = [...server.sessionsByDevice.get(identity.deviceId)]
+  assert.equal(deviceSessions.length, 1)
+  assert.equal(deviceSessions[0], server.rooms.get('replace-room').clients.get(identity.deviceId))
+
+  const replacementClose = waitForClose(replacement.socket)
+  replacement.socket.terminate()
+  await replacementClose
+  await waitFor(async () => (await health()).clients === 0)
+  await waitFor(() => !server.sessionsByDevice.has(identity.deviceId))
+})
+
+test('relationship acknowledgement waits for durable persistence', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bongocat-relay-ack-'))
+  const file = path.join(directory, 'relationships.json')
+  const server = createRelayServer({ dataFile: file, quiet: true, persistenceDelayMs: 60_000 })
+  await server.listen(0)
+  const { port } = server.address()
+  const baseUrl = `ws://127.0.0.1:${port}`
+  const alice = createIdentity()
+  const bob = createIdentity()
+  const aliceClient = await authenticate(baseUrl, alice, 'alice-room', 'alice-code', 'Alice')
+  const bobClient = await authenticate(baseUrl, bob, 'bob-room', 'bob-code', 'Bob')
+  t.after(async () => {
+    aliceClient.socket.terminate()
+    bobClient.socket.terminate()
+    await server.close()
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  aliceClient.client.send({
+    type: 'friend_request',
+    version: 2,
+    deviceId: bob.deviceId,
+  })
+  await aliceClient.client.next('relationship_ack')
+
+  const reopened = new RelationshipStore(file)
+  assert.deepEqual(reopened.relationship(alice.deviceId).outgoingInvites, [bob.deviceId])
+  await reopened.close()
 })
 
 test('blocking a device is symmetric and relationships survive a server restart', async (t) => {
@@ -399,14 +610,17 @@ test('blocking a device is symmetric and relationships survive a server restart'
   store.block(alice.deviceId, bob.deviceId)
   assert.equal(store.isBlocked(bob.deviceId, alice.deviceId), true)
   assert.equal(store.areFriends(bob.deviceId, alice.deviceId), false)
+  await store.flush()
 
   const reopened = new RelationshipStore(file)
   assert.equal(reopened.isBlocked(bob.deviceId, alice.deviceId), true)
   assert.equal(reopened.areFriends(bob.deviceId, alice.deviceId), false)
+  await reopened.close()
+  await store.close()
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
 })
 
-test('friend invitations persist at both ends and can be accepted', (t) => {
+test('friend invitations persist at both ends and can be accepted', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bongocat-relay-invite-'))
   const file = path.join(directory, 'relationships.json')
   const alice = createIdentity()
@@ -416,9 +630,57 @@ test('friend invitations persist at both ends and can be accepted', (t) => {
   store.registerDevice(bob.deviceId, bob.publicKey, 'Bob')
   assert.equal(store.requestFriend(alice.deviceId, bob.deviceId), true)
   assert.deepEqual(store.relationship(bob.deviceId).incomingInvites, [alice.deviceId])
+  await store.flush()
 
   const reopened = new RelationshipStore(file)
   assert.equal(reopened.acceptFriend(bob.deviceId, alice.deviceId), true)
   assert.equal(reopened.areFriends(alice.deviceId, bob.deviceId), true)
+  await reopened.close()
+  await store.close()
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+})
+
+test('unchanged device registrations update memory without rewriting the store file', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bongocat-relay-noop-'))
+  const file = path.join(directory, 'relationships.json')
+  let now = 1_000
+  const store = new RelationshipStore(file, {
+    clock: () => now,
+    flushDelayMs: 10,
+  })
+  const identity = createIdentity()
+  store.registerDevice(identity.deviceId, identity.publicKey, 'Alice')
+  await store.flush()
+  const persisted = fs.readFileSync(file, 'utf8')
+
+  now = 2_000
+  const device = store.registerDevice(identity.deviceId, identity.publicKey, 'Alice')
+  assert.equal(device.lastSeenAt, 2_000)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(fs.readFileSync(file, 'utf8'), persisted)
+
+  await store.close()
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+})
+
+test('closing the store preserves coalesced device and relationship changes', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bongocat-relay-close-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'relationships.json')
+  const store = new RelationshipStore(file, { flushDelayMs: 60_000 })
+  const alice = createIdentity()
+  const bob = createIdentity()
+  store.registerDevice(alice.deviceId, alice.publicKey, 'Alice')
+  store.registerDevice(bob.deviceId, bob.publicKey, 'Bob')
+  store.requestFriend(alice.deviceId, bob.deviceId)
+  await store.close()
+
+  const reopened = new RelationshipStore(file)
+  try {
+    assert.equal(reopened.device(alice.deviceId).nickname, 'Alice')
+    assert.equal(reopened.device(bob.deviceId).nickname, 'Bob')
+    assert.deepEqual(reopened.relationship(alice.deviceId).outgoingInvites, [bob.deviceId])
+  } finally {
+    await reopened.close()
+  }
 })
