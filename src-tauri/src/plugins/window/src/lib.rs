@@ -14,6 +14,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::hide_window,
             commands::set_always_on_top,
             commands::set_taskbar_visibility,
+            commands::open_preference_window,
+            commands::toggle_preference_window,
         ])
         .build()
 }

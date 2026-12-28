@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Button, Flex, Input, Tag } from 'antdv-next'
 import { storeToRefs } from 'pinia'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import ProListItem from '@/components/pro-list-item/index.vue'
@@ -33,9 +33,9 @@ async function handleDisconnect() {
 
 // Status text
 const statusText = computed(() => {
-  if (connecting.value) return '🟡 ' + t('pages.preference.buddy.status.connecting')
-  if (connected.value) return '🟢 ' + t('pages.preference.buddy.status.connected') + ' · ' + clientId.value
-  return '⚪ ' + t('pages.preference.buddy.status.disconnected')
+  if (connecting.value) return `🟡 ${t('pages.preference.buddy.status.connecting')}`
+  if (connected.value) return `🟢 ${t('pages.preference.buddy.status.connected')} · ${clientId.value}`
+  return `⚪ ${t('pages.preference.buddy.status.disconnected')}`
 })
 
 // Peer display helpers
@@ -60,25 +60,6 @@ function offlineDuration(peer: { online: boolean, last_seen_at: number }): strin
   const secs = Math.max(0, now - peer.last_seen_at)
   return formatDuration(secs)
 }
-
-onMounted(async () => {
-  try {
-    const status = await buddyStore.getStatus()
-    if (status.connected) {
-      connected.value = true
-      if (status.client_id) clientId.value = status.client_id
-      const myId = clientId.value
-      peers.value = myId ? status.peers.filter(p => p.client_id !== myId) : status.peers
-      buddyStore.startPolling()
-    }
-  } catch {
-    // Not connected
-  }
-})
-
-onUnmounted(() => {
-  buddyStore.stopPolling()
-})
 </script>
 
 <template>

@@ -15,7 +15,7 @@
       {
         "label": "main",
         "title": "BongoCat",
-        "url": "index.html/#/",
+        "url": "pet.html",
         "shadow": false,
         "alwaysOnTop": true,
         "transparent": true,
@@ -23,16 +23,6 @@
         "acceptFirstMouse": true,
         "skipTaskbar": true,
         "maximizable": false
-      },
-      {
-        "label": "preference",
-        "url": "index.html/#/preference",
-        "visible": false,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "minWidth": 800,
-        "minHeight": 600,
-        "skipTaskbar": true
       }
     ],
     "security": {

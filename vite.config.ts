@@ -15,6 +15,14 @@ export default defineConfig(async () => ({
       '@': resolve(__dirname, 'src'),
     },
   },
+  build: {
+    rollupOptions: {
+      input: {
+        settings: resolve(__dirname, 'index.html'),
+        pet: resolve(__dirname, 'pet.html'),
+      },
+    },
+  },
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent vite from obscuring rust errors

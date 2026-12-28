@@ -7,10 +7,6 @@ import { groupBy } from 'es-toolkit/compat'
 import JSON5 from 'json5'
 import { Application, Ticker } from 'pixi.js'
 
-import type { ModelSize } from '@/composables/useModel'
-
-import { i18n } from '@/locales'
-
 import { join } from './path'
 
 Config.MouseFollow = false
@@ -18,28 +14,38 @@ Config.MouseFollow = false
 // GC-pause machines don't spend every frame inside Live2D updates.
 Ticker.shared.maxFPS = 30
 
+export interface ModelSize {
+  width: number
+  height: number
+}
+
 class Live2d {
   private app: Application | null = null
+  private paused = false
   public model: Live2DSprite | null = null
 
   constructor() { }
 
-  private initApp() {
+  private async initApp(): Promise<void> {
     if (this.app) return
 
     const view = document.getElementById('live2dCanvas') as HTMLCanvasElement
+    const app = new Application()
 
-    this.app = new Application()
-
-    return this.app.init({
+    await app.init({
       view,
       resizeTo: window,
       backgroundAlpha: 0,
       autoDensity: false,
+      autoStart: false,
+      sharedTicker: true,
       // GPU side: use real screen pixels on HiDPI displays,
       // but at most 1.25× so old GPUs aren't pushed to 2×+ fill-rate.
       resolution: Math.min(window.devicePixelRatio, 1.25),
     })
+
+    this.app = app
+    if (!this.paused) Ticker.shared.start()
   }
 
   public async load(path: string) {
@@ -52,7 +58,7 @@ class Live2d {
     const modelFile = files.find(file => file.name.endsWith('.model3.json'))
 
     if (!modelFile) {
-      throw new Error(i18n.global.t('utils.live2d.hints.notFound'))
+      throw new Error('Live2D model file was not found')
     }
 
     const modelPath = join(path, modelFile.name)
@@ -92,7 +98,11 @@ class Live2d {
   public destroy() {
     if (!this.model) return
 
-    this.model?.destroy()
+    this.model.stopVoice()
+    this.model.releaseMotions()
+    this.model.releaseExpressions()
+    this.model.removeFromParent()
+    this.model.destroy({ texture: true, textureSource: true })
 
     this.model = null
   }
@@ -141,11 +151,15 @@ class Live2d {
 
   /** Stop the render loop when window is hidden or unfocused */
   public pause() {
+    if (this.paused) return
+    this.paused = true
     Ticker.shared.stop()
   }
 
   /** Resume the render loop */
   public resume() {
+    if (!this.paused) return
+    this.paused = false
     Ticker.shared.start()
   }
 }

@@ -3,18 +3,16 @@ import type { Update } from '@tauri-apps/plugin-updater'
 
 import { relaunch } from '@tauri-apps/plugin-process'
 import { check } from '@tauri-apps/plugin-updater'
-import { useIntervalFn } from '@vueuse/core'
 import { Flex, message, Modal } from 'antdv-next'
 import dayjs from 'dayjs'
 import utc from 'dayjs/plugin/utc'
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import VueMarkdown from 'vue-markdown-render'
 
 import { useTauriListen } from '@/composables/useTauriListen'
 import { GITHUB_LINK, LISTEN_KEY, UPGRADE_LINK_ACCESS_KEY } from '@/constants'
 import { showWindow } from '@/plugins/window'
-import { useGeneralStore } from '@/stores/general'
 
 dayjs.extend(utc)
 
@@ -26,7 +24,6 @@ interface State {
   downloadProgress: number
 }
 
-const generalStore = useGeneralStore()
 const state = reactive<State>({
   open: false,
   downloading: false,
@@ -34,18 +31,6 @@ const state = reactive<State>({
 })
 const MESSAGE_KEY = 'updatable'
 const { t } = useI18n()
-
-const { pause, resume } = useIntervalFn(checkUpdate, 1000 * 60 * 60 * 24)
-
-watch(() => generalStore.update.autoCheck, (value) => {
-  pause()
-
-  if (!value) return
-
-  checkUpdate()
-
-  resume()
-}, { immediate: true })
 
 useTauriListen<boolean>(LISTEN_KEY.UPDATE_APP, () => {
   checkUpdate(true)

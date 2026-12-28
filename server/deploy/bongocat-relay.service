@@ -9,6 +9,7 @@ ExecStart=/usr/bin/node src/index.js
 Restart=always
 RestartSec=2
 EnvironmentFile=/opt/bongocat-relay/server/.env
+StateDirectory=bongocat-relay
 LimitNOFILE=65535
 
 [Install]

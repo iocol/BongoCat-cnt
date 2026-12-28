@@ -3,6 +3,8 @@ const COMMANDS: &[&str] = &[
     "hide_window",
     "set_always_on_top",
     "set_taskbar_visibility",
+    "open_preference_window",
+    "toggle_preference_window",
 ];
 
 fn main() {
