@@ -43,6 +43,8 @@ struct CntLiveState {
     last_mouse_activity: u64,
     last_captured_down: u64,
     diagnostics_seeded: bool,
+    model_is_gamepad: bool,
+    last_model_check: Option<Instant>,
 }
 
 impl Default for CntLiveState {
@@ -61,6 +63,8 @@ impl Default for CntLiveState {
             last_mouse_activity: 0,
             last_captured_down: 0,
             diagnostics_seeded: false,
+            model_is_gamepad: false,
+            last_model_check: None,
         }
     }
 }
@@ -140,6 +144,13 @@ impl CntBridge {
             state.peers = status.peers.clone();
             state.buddy_status = Some(status);
         }
+        if let Ok(reactions) = service.buddy.take_reactions()
+            && let Some(latest) = reactions.into_iter().last()
+            && let Ok(mut state) = live.lock()
+        {
+            state.reaction = Some((latest, Instant::now() + REACTION_TOAST_DURATION));
+            state.dirty = true;
+        }
 
         let (proxy_producer, hud_consumer) = latest_hud_channel();
         let (viewport_reporter, proxy_viewport_reader) = latest_viewport_channel();
@@ -176,13 +187,33 @@ impl CntBridge {
     pub(crate) fn observe_runtime(&self, runtime: &RuntimeClient) {
         let diag = runtime.input_diagnostics();
         let gamepad_connected = runtime.connected_gamepad_count() > 0;
+        let should_check_model = self
+            .live
+            .lock()
+            .ok()
+            .is_some_and(|s| s.last_model_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)));
+        let polled_model_gamepad = if should_check_model {
+            Some(
+                runtime
+                    .snapshot()
+                    .active_model
+                    .is_some_and(|m| m.id.as_str().to_ascii_lowercase().contains("gamepad")),
+            )
+        } else {
+            None
+        };
 
         let (key_delta, mouse_delta, gamepad_delta) = {
             let Ok(mut state) = self.live.lock() else {
                 return;
             };
-            if state.is_gamepad_mode != gamepad_connected {
-                state.is_gamepad_mode = gamepad_connected;
+            if let Some(is_gp_model) = polled_model_gamepad {
+                state.model_is_gamepad = is_gp_model;
+                state.last_model_check = Some(Instant::now());
+            }
+            let next_gamepad_mode = gamepad_connected || state.model_is_gamepad;
+            if state.is_gamepad_mode != next_gamepad_mode {
+                state.is_gamepad_mode = next_gamepad_mode;
                 state.dirty = true;
             }
             if !state.diagnostics_seeded {
@@ -331,9 +362,18 @@ impl CntBridge {
             let font = compositor.font();
             let mut nodes = Vec::new();
             if show_pill {
-                let pill_raw = format_pill_text(&summary, is_gamepad);
+                let online_count = peers.iter().filter(|p| p.online).count();
+                let mut pill_raw = format_pill_text(&summary, is_gamepad);
+                if online_count > 0 {
+                    pill_raw.push_str(&format!(" · {online_count}在线"));
+                }
                 let pill_text = sanitize_for_font(&pill_raw, font);
-                nodes.push(UiNode::button("pill_toggle", pill_text, ActionIcon::Play));
+                let pill_icon = if online_count > 0 {
+                    ActionIcon::Play
+                } else {
+                    ActionIcon::Restart
+                };
+                nodes.push(UiNode::button("pill_toggle", pill_text, pill_icon));
                 if details_open {
                     for line in format_detail_lines(&summary, &peers, details_page, is_gamepad) {
                         nodes.push(UiNode::Text {

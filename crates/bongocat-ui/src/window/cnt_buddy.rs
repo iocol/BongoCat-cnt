@@ -1,18 +1,24 @@
 //! Native GPUI Buddy relay settings page for `bongocat-ui`.
 //!
-//! Kept isolated from upstream `bongocat-ui/src/window/*.rs` so rebasing onto newer
-//! `ayangweb/BongoCat` releases touches only a single entry in `navigation.rs` / `render.rs`.
+//! Full parity with BongoCat-cnt v2.0.0:
+//! - 3-state connection status (disconnected / connecting / connected · client_id)
+//! - Live relay/auth error polling from `BuddyState::last_error()`
+//! - Password-masked Room Secret input with built-in eye toggle
+//! - All 4 config inputs locked while connected or connecting
+//! - Numbered peer list with online/offline badge, today stats, offline duration, and Remove
 
 use super::*;
 use bongocat_cnt::{
     BuddyConfig, BuddyStatus,
-    hud::{format_number, format_time},
+    hud::{format_number, format_offline_duration, format_time},
 };
 use gpui_kit::component::Sizable;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 pub(crate) struct CntBuddyPageState {
     pub(crate) status: Option<BuddyStatus>,
+    pub(crate) connecting: bool,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) server_url_input: Option<Entity<InputState>>,
@@ -23,8 +29,19 @@ pub(crate) struct CntBuddyPageState {
 
 impl CntBuddyPageState {
     pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+        let mut changed = false;
+        let next_connecting = service.buddy.is_connecting();
+        if self.connecting != next_connecting {
+            self.connecting = next_connecting;
+            changed = true;
+        }
+        let next_error = service.buddy.last_error();
+        if self.error != next_error {
+            self.error = next_error;
+            changed = true;
+        }
         if let Ok(status) = service.buddy.get_status() {
-            let changed = self.status.as_ref().map(|s| {
+            let status_changed = self.status.as_ref().map(|s| {
                 (
                     s.connected,
                     &s.client_id,
@@ -32,7 +49,7 @@ impl CntBuddyPageState {
                     s.peers.len(),
                     s.peers
                         .iter()
-                        .map(|p| (&p.client_id, p.online, &p.today))
+                        .map(|p| (&p.client_id, p.online, &p.today, p.last_seen_at))
                         .collect::<Vec<_>>(),
                 )
             }) != Some((
@@ -43,15 +60,15 @@ impl CntBuddyPageState {
                 status
                     .peers
                     .iter()
-                    .map(|p| (&p.client_id, p.online, &p.today))
+                    .map(|p| (&p.client_id, p.online, &p.today, p.last_seen_at))
                     .collect::<Vec<_>>(),
             ));
-            if changed {
+            if status_changed {
                 self.status = Some(status);
-                return true;
+                changed = true;
             }
         }
-        false
+        changed
     }
 
     fn ensure_inputs(
@@ -74,11 +91,13 @@ impl CntBuddyPageState {
                 .placeholder("room-id")
                 .default_value(cfg.room_id)
         }));
-        self.room_secret_input = Some(cx.new(|cx| {
+        let secret_state = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("room-secret")
                 .default_value(cfg.room_secret)
-        }));
+        });
+        secret_state.update(cx, |state, cx| state.set_masked(true, window, cx));
+        self.room_secret_input = Some(secret_state);
         self.nickname_input = Some(cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Nickname")
@@ -104,6 +123,13 @@ impl CntBuddyPageState {
 
 fn zh(language: SettingsLanguage) -> bool {
     matches!(language, SettingsLanguage::ChineseSimplified)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub(super) fn content(
@@ -138,12 +164,43 @@ pub(super) fn content(
         .status
         .as_ref()
         .is_some_and(|status| status.connected);
+    let connecting = view.cnt_buddy.connecting && !connected;
+    let locked = connected || connecting;
+    let client_id = view
+        .cnt_buddy
+        .status
+        .as_ref()
+        .and_then(|status| status.client_id.clone());
     let peers = view
         .cnt_buddy
         .status
         .as_ref()
         .map(|status| status.peers.clone())
         .unwrap_or_default();
+
+    let status_label: SharedString = if connected {
+        if let Some(id) = client_id.as_deref() {
+            if is_zh {
+                format!("● 已连接 · {id}").into()
+            } else {
+                format!("● Connected · {id}").into()
+            }
+        } else if is_zh {
+            "● 已连接到好友中继".into()
+        } else {
+            "● Connected to Buddy Relay".into()
+        }
+    } else if connecting {
+        if is_zh {
+            "◐ 正在连接...".into()
+        } else {
+            "◐ Connecting...".into()
+        }
+    } else if is_zh {
+        "○ 未连接".into()
+    } else {
+        "○ Disconnected".into()
+    };
 
     let status_badge = div()
         .rounded_md()
@@ -160,17 +217,7 @@ pub(super) fn content(
                 .text_sm()
                 .font_medium()
                 .text_color(tokens.text)
-                .child(if connected {
-                    if is_zh {
-                        "● 已连接到好友中继"
-                    } else {
-                        "● Connected to Buddy Relay"
-                    }
-                } else if is_zh {
-                    "○ 未连接"
-                } else {
-                    "○ Disconnected"
-                }),
+                .child(status_label),
         )
         .child(
             div()
@@ -183,15 +230,16 @@ pub(super) fn content(
                 }),
         );
 
-    let field_row = |label: &'static str, input: Option<Entity<InputState>>| {
+    let field_row = |label: &'static str, input: Option<Entity<InputState>>, secret: bool| {
         let mut row = div().flex().flex_col().gap_1().child(
-            div()
-                .text_xs()
-                .text_color(tokens.muted)
-                .child(label),
+            div().text_xs().text_color(tokens.muted).child(label),
         );
         if let Some(input) = input {
-            row = row.child(Input::new(&input));
+            let mut widget = Input::new(&input).disabled(locked);
+            if secret {
+                widget = widget.mask_toggle();
+            }
+            row = row.child(widget);
         }
         row
     };
@@ -209,20 +257,28 @@ pub(super) fn content(
         .flex_col()
         .gap_3()
         .child(field_row(
-            if is_zh { "服务器地址 (wss://)" } else { "Server URL (wss://)" },
+            if is_zh {
+                "服务器地址 (wss://)"
+            } else {
+                "Server URL (wss://)"
+            },
             view.cnt_buddy.server_url_input.clone(),
+            false,
         ))
         .child(field_row(
             if is_zh { "房间 ID" } else { "Room ID" },
             view.cnt_buddy.room_id_input.clone(),
+            false,
         ))
         .child(field_row(
             if is_zh { "房间密钥" } else { "Room Secret" },
             view.cnt_buddy.room_secret_input.clone(),
+            true,
         ))
         .child(field_row(
             if is_zh { "我的昵称" } else { "Nickname" },
             view.cnt_buddy.nickname_input.clone(),
+            false,
         ))
         .child(
             div()
@@ -232,6 +288,7 @@ pub(super) fn content(
                     Button::new("cnt-buddy-save")
                         .label(if is_zh { "保存配置" } else { "Save Config" })
                         .small()
+                        .disabled(locked)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             let cfg = view.cnt_buddy.read_config(cx);
                             match save_svc.buddy.save_config(cfg) {
@@ -251,7 +308,7 @@ pub(super) fn content(
                             cx.notify();
                         })),
                 )
-                .child(if connected {
+                .child(if locked {
                     Button::new("cnt-buddy-disconnect")
                         .label(if is_zh { "断开连接" } else { "Disconnect" })
                         .small()
@@ -309,7 +366,11 @@ pub(super) fn content(
                 .text_sm()
                 .font_semibold()
                 .text_color(tokens.text)
-                .child(if is_zh { "好友列表" } else { "Peers" }),
+                .child(if is_zh {
+                    format!("好友列表 ({})", peers.len())
+                } else {
+                    format!("Peers ({})", peers.len())
+                }),
         );
 
     if peers.is_empty() {
@@ -317,16 +378,57 @@ pub(super) fn content(
             div()
                 .text_xs()
                 .text_color(tokens.muted)
-                .child(if is_zh {
-                    "暂无好友记录"
+                .child(if connected {
+                    if is_zh {
+                        "房间内暂无其他好友"
+                    } else {
+                        "No other peers in room"
+                    }
+                } else if is_zh {
+                    "尚未连接好友中继"
                 } else {
-                    "No peers yet"
+                    "Not connected to relay"
                 }),
         );
     } else {
-        for peer in peers {
+        let now_secs = now_unix_secs();
+        for (idx, peer) in peers.into_iter().enumerate() {
             let remove_svc = service.clone();
             let remove_id = peer.client_id.clone();
+            let badge_bg = if peer.online {
+                gpui_kit::hsla(142.0 / 360.0, 0.65, 0.36, 0.22)
+            } else {
+                tokens.overlay
+            };
+            let badge_fg = if peer.online {
+                gpui_kit::hsla(142.0 / 360.0, 0.65, 0.45, 1.0)
+            } else {
+                tokens.muted
+            };
+            let mut stats_line = if is_zh {
+                format!(
+                    "键 {} · 鼠 {} · 时 {}",
+                    format_number(peer.today.key_presses),
+                    format_number(peer.today.mouse_clicks),
+                    format_time(peer.today.active_sec)
+                )
+            } else {
+                format!(
+                    "{} keys · {} clicks · {}",
+                    format_number(peer.today.key_presses),
+                    format_number(peer.today.mouse_clicks),
+                    format_time(peer.today.active_sec)
+                )
+            };
+            if !peer.online {
+                let dur = format_offline_duration(peer.last_seen_at, now_secs, is_zh);
+                stats_line.push_str(&if is_zh {
+                    format!(" · 离线 {dur}")
+                } else {
+                    format!(" · offline {dur}")
+                });
+            }
+
             peers_card = peers_card.child(
                 div()
                     .flex()
@@ -341,41 +443,48 @@ pub(super) fn content(
                         div()
                             .flex()
                             .flex_col()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(tokens.text)
-                                    .child(format!(
-                                        "{} {}",
-                                        if peer.online { "●" } else { "○" },
-                                        peer.nickname
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(tokens.text)
+                                            .child(format!("{}. {}", idx + 1, peer.nickname)),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_sm()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .text_color(badge_fg)
+                                            .child(if peer.online {
+                                                if is_zh { "在线" } else { "Online" }
+                                            } else if is_zh {
+                                                "离线"
+                                            } else {
+                                                "Offline"
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(tokens.muted)
-                                    .child(if is_zh {
-                                        format!(
-                                            "按键 {} · 点击 {} · 活跃 {}",
-                                            format_number(peer.today.key_presses),
-                                            format_number(peer.today.mouse_clicks),
-                                            format_time(peer.today.active_sec)
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} keys · {} clicks · {} active",
-                                            format_number(peer.today.key_presses),
-                                            format_number(peer.today.mouse_clicks),
-                                            format_time(peer.today.active_sec)
-                                        )
-                                    }),
+                                    .child(stats_line),
                             ),
                     )
                     .child(
                         Button::new(SharedString::from(format!("cnt-peer-rm-{}", peer.client_id)))
                             .label(if is_zh { "移除" } else { "Remove" })
                             .small()
+                            .danger()
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 let sink = remove_svc.sink();
                                 if let Err(error) =

@@ -81,6 +81,8 @@ pub struct CalendarCell {
     pub key_presses: u64,
     pub mouse_clicks: u64,
     pub active_seconds: u64,
+    pub gamepad_presses: u64,
+    pub gamepad_stick_seconds: u64,
     pub intensity: u8,
 }
 
@@ -91,6 +93,8 @@ pub struct CalendarMonthView {
     pub total_keys: u64,
     pub total_clicks: u64,
     pub total_active_seconds: u64,
+    pub total_gamepad_presses: u64,
+    pub total_gamepad_stick_seconds: u64,
     pub days_with_record: usize,
     pub cells: Vec<CalendarCell>,
 }
@@ -107,38 +111,54 @@ pub fn build_calendar_month(snapshot: &StatsSnapshot, year: i32, month: u32) -> 
     let mut total_keys = 0_u64;
     let mut total_clicks = 0_u64;
     let mut total_active_seconds = 0_u64;
+    let mut total_gamepad_presses = 0_u64;
+    let mut total_gamepad_stick_seconds = 0_u64;
     let mut days_with_record = 0_usize;
 
     for offset in 0..42_i64 {
         let date = grid_start + Duration::days(offset);
         let in_month = date.year() == year && date.month() == month;
         let date_str = date.format("%Y-%m-%d").to_string();
-        let (keys, clicks, active) = if date == today {
+        let (keys, clicks, active, gamepad_presses, gamepad_stick_seconds) = if date == today {
             (
                 snapshot.today_key_presses,
                 snapshot.today_mouse_clicks,
                 snapshot.today_active_seconds,
+                snapshot.today_gamepad_presses,
+                snapshot.today_gamepad_stick_seconds,
             )
         } else if let Some(record) = snapshot.daily_records.get(&date_str) {
             (
                 record.key_presses,
                 record.mouse_clicks,
                 record.active_seconds,
+                record.gamepad_presses,
+                record.gamepad_stick_seconds,
             )
         } else {
-            (0, 0, 0)
+            (0, 0, 0, 0, 0)
         };
 
         if in_month {
             total_keys = total_keys.saturating_add(keys);
             total_clicks = total_clicks.saturating_add(clicks);
             total_active_seconds = total_active_seconds.saturating_add(active);
-            if keys > 0 || clicks > 0 || active > 0 {
+            total_gamepad_presses = total_gamepad_presses.saturating_add(gamepad_presses);
+            total_gamepad_stick_seconds =
+                total_gamepad_stick_seconds.saturating_add(gamepad_stick_seconds);
+            if keys > 0
+                || clicks > 0
+                || active > 0
+                || gamepad_presses > 0
+                || gamepad_stick_seconds > 0
+            {
                 days_with_record += 1;
             }
         }
 
-        let activity = keys.saturating_add(clicks);
+        let activity = keys
+            .saturating_add(clicks)
+            .saturating_add(gamepad_presses);
         let intensity = match activity {
             0 => 0,
             1..=499 => 1,
@@ -155,6 +175,8 @@ pub fn build_calendar_month(snapshot: &StatsSnapshot, year: i32, month: u32) -> 
             key_presses: keys,
             mouse_clicks: clicks,
             active_seconds: active,
+            gamepad_presses,
+            gamepad_stick_seconds,
             intensity,
         });
     }
@@ -165,6 +187,8 @@ pub fn build_calendar_month(snapshot: &StatsSnapshot, year: i32, month: u32) -> 
         total_keys,
         total_clicks,
         total_active_seconds,
+        total_gamepad_presses,
+        total_gamepad_stick_seconds,
         days_with_record,
         cells,
     }
@@ -190,5 +214,96 @@ pub fn format_time(seconds: u64) -> String {
         format!("{hours}h{minutes}m")
     } else {
         format!("{minutes}m")
+    }
+}
+
+/// Formats how long a peer has been offline, matching friend's `offlineDuration`.
+pub fn format_offline_duration(last_seen_at: u64, now_secs: u64, is_zh: bool) -> String {
+    let secs = now_secs.saturating_sub(last_seen_at);
+    if secs < 60 {
+        return if is_zh {
+            format!("{secs}秒")
+        } else {
+            format!("{secs}s")
+        };
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return if is_zh {
+            format!("{mins}分")
+        } else {
+            format!("{mins}m")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        let rem_m = mins % 60;
+        return if is_zh {
+            format!("{hours}小时{rem_m}分")
+        } else {
+            format!("{hours}h{rem_m}m")
+        };
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    if is_zh {
+        format!("{days}天{rem_h}小时")
+    } else {
+        format!("{days}d{rem_h}h")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::{DailyRecord, StatsDisplay};
+
+    #[test]
+    fn calendar_month_includes_gamepad_totals_and_intensity() {
+        let mut snapshot = StatsSnapshot {
+            display: StatsDisplay::default(),
+            today_date: "2026-12-15".into(),
+            today_active_seconds: 120,
+            today_key_presses: 10,
+            today_mouse_clicks: 5,
+            today_gamepad_presses: 600,
+            today_gamepad_stick_seconds: 90,
+            last_key_presses: 0,
+            last_mouse_clicks: 0,
+            last_gamepad_presses: 0,
+            daily_records: Default::default(),
+        };
+        snapshot.daily_records.insert(
+            "2026-12-10".into(),
+            DailyRecord {
+                key_presses: 0,
+                mouse_clicks: 0,
+                active_seconds: 0,
+                gamepad_presses: 500,
+                gamepad_stick_seconds: 30,
+            },
+        );
+        let view = build_calendar_month(&snapshot, 2026, 12);
+        assert_eq!(view.cells.len(), 42);
+        let cell_10 = view
+            .cells
+            .iter()
+            .find(|c| c.date == "2026-12-10")
+            .expect("2026-12-10 cell");
+        assert_eq!(cell_10.gamepad_presses, 500);
+        assert_eq!(cell_10.gamepad_stick_seconds, 30);
+        assert_eq!(cell_10.intensity, 2);
+        assert!(view.total_gamepad_presses >= 500);
+        assert!(view.total_gamepad_stick_seconds >= 30);
+    }
+
+    #[test]
+    fn offline_duration_formats_zh_and_en() {
+        assert_eq!(format_offline_duration(100, 145, true), "45秒");
+        assert_eq!(format_offline_duration(100, 145, false), "45s");
+        assert_eq!(format_offline_duration(0, 3665, true), "1小时1分");
+        assert_eq!(format_offline_duration(0, 3665, false), "1h1m");
+        assert_eq!(format_offline_duration(0, 90_000, true), "1天1小时");
+        assert_eq!(format_offline_duration(0, 90_000, false), "1d1h");
     }
 }

@@ -1,7 +1,11 @@
 //! Native GPUI statistics & 42-cell monthly heatmap calendar page for `bongocat-ui`.
 //!
-//! Kept isolated from upstream `bongocat-ui/src/window/*.rs` so rebasing onto newer
-//! `ayangweb/BongoCat` releases touches only a single entry in `navigation.rs` / `render.rs`.
+//! Full parity with BongoCat-cnt v2.0.0:
+//! - Today's 5 stat cards (keys, clicks, active, gamepad presses, stick time)
+//! - Floating pill visibility switch & 4-corner position picker
+//! - Safe 2-click "Reset All" confirmation (never wipes history on a misclick)
+//! - Export JSON snapshot & Open Data Directory buttons
+//! - 42-cell (6x7) monthly calendar with inline keyboard/mouse & gamepad stats
 
 use super::*;
 use bongocat_cnt::{
@@ -17,6 +21,8 @@ pub(crate) struct CntStatsPageState {
     pub(crate) calendar_year: i32,
     pub(crate) calendar_month: u32,
     pub(crate) selected_date: Option<String>,
+    pub(crate) confirm_reset: bool,
+    pub(crate) notice: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) initialized_date: bool,
 }
@@ -29,6 +35,8 @@ impl Default for CntStatsPageState {
             calendar_year: 2026,
             calendar_month: 1,
             selected_date: None,
+            confirm_reset: false,
+            notice: None,
             last_error: None,
             initialized_date: false,
         }
@@ -105,10 +113,10 @@ fn zh(language: SettingsLanguage) -> bool {
 fn intensity_color(intensity: u8, tokens: &Tokens, is_dark: bool) -> Hsla {
     match intensity {
         0 => tokens.overlay,
-        1 => gpui_kit::hsla(142.0 / 360.0, 0.45, if is_dark { 0.24 } else { 0.82 }, 1.0),
-        2 => gpui_kit::hsla(142.0 / 360.0, 0.55, if is_dark { 0.34 } else { 0.65 }, 1.0),
-        3 => gpui_kit::hsla(142.0 / 360.0, 0.65, if is_dark { 0.44 } else { 0.48 }, 1.0),
-        _ => gpui_kit::hsla(142.0 / 360.0, 0.72, if is_dark { 0.54 } else { 0.34 }, 1.0),
+        1 => gpui_kit::hsla(142.0 / 360.0, 0.45, if is_dark { 0.22 } else { 0.86 }, 1.0),
+        2 => gpui_kit::hsla(142.0 / 360.0, 0.55, if is_dark { 0.30 } else { 0.72 }, 1.0),
+        3 => gpui_kit::hsla(142.0 / 360.0, 0.65, if is_dark { 0.38 } else { 0.54 }, 1.0),
+        _ => gpui_kit::hsla(142.0 / 360.0, 0.72, if is_dark { 0.46 } else { 0.38 }, 1.0),
     }
 }
 
@@ -147,7 +155,7 @@ pub(super) fn content(
     let card = |label: SharedString, value: SharedString| {
         div()
             .flex_1()
-            .min_w(px(110.0))
+            .min_w(px(108.0))
             .rounded_md()
             .border_1()
             .border_color(tokens.border)
@@ -236,7 +244,110 @@ pub(super) fn content(
     let toggle_svc = service.clone();
     let toggle_pos = display.position.clone();
     let toggle_visible = display.visible;
+    let export_svc = service.clone();
+    let open_dir_path = service.paths.data_dir.clone();
     let reset_svc = service.clone();
+    let confirm_reset = view.cnt_stats.confirm_reset;
+
+    let action_buttons = if confirm_reset {
+        div()
+            .flex()
+            .gap_1()
+            .child(
+                Button::new("cnt-reset-confirm")
+                    .label(if is_zh { "确认清空全部？" } else { "Confirm Clear?" })
+                    .small()
+                    .danger()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cnt_stats.confirm_reset = false;
+                        if let Err(error) = reset_svc.stats.reset() {
+                            view.cnt_stats.last_error = Some(error);
+                            view.cnt_stats.notice = None;
+                        } else {
+                            view.cnt_stats.last_error = None;
+                            view.cnt_stats.notice = Some(if is_zh {
+                                "已重置全部统计记录".to_owned()
+                            } else {
+                                "All statistics cleared".to_owned()
+                            });
+                            view.cnt_stats.refresh_from(&reset_svc);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cnt-reset-cancel")
+                    .label(if is_zh { "取消" } else { "Cancel" })
+                    .small()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cnt_stats.confirm_reset = false;
+                        cx.notify();
+                    })),
+            )
+    } else {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Button::new("cnt-export-json")
+                    .label(if is_zh { "导出 JSON" } else { "Export JSON" })
+                    .small()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        match export_svc.stats.export_json() {
+                            Ok(json) => {
+                                let today_label = export_svc
+                                    .stats
+                                    .summary()
+                                    .map(|s| s.today_date)
+                                    .unwrap_or_else(|_| "stats".to_owned());
+                                let filename = format!("stats-export-{today_label}.json");
+                                let target = export_svc.paths.data_dir.join(&filename);
+                                match std::fs::write(&target, json) {
+                                    Ok(()) => {
+                                        view.cnt_stats.last_error = None;
+                                        view.cnt_stats.notice = Some(if is_zh {
+                                            format!("已导出：{filename}")
+                                        } else {
+                                            format!("Exported: {filename}")
+                                        });
+                                    }
+                                    Err(error) => {
+                                        view.cnt_stats.notice = None;
+                                        view.cnt_stats.last_error = Some(error.to_string());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                view.cnt_stats.notice = None;
+                                view.cnt_stats.last_error = Some(error);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cnt-open-data-dir")
+                    .label(if is_zh { "打开数据目录" } else { "Data Folder" })
+                    .small()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if let Err(error) = bongocat_platform::open_directory(&open_dir_path) {
+                            view.cnt_stats.last_error = Some(error.to_string());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cnt-reset-all")
+                    .label(if is_zh { "重置全部统计" } else { "Reset All" })
+                    .small()
+                    .danger()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cnt_stats.confirm_reset = true;
+                        cx.notify();
+                    })),
+            )
+    };
 
     let controls_card = div()
         .rounded_md()
@@ -297,8 +408,10 @@ pub(super) fn content(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_xs()
@@ -315,21 +428,7 @@ pub(super) fn content(
                             "Pill hidden; counting continues in background"
                         }),
                 )
-                .child(
-                    Button::new("cnt-reset-today")
-                        .label(if is_zh { "重置今日" } else { "Reset Today" })
-                        .small()
-                        .danger()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Err(error) = reset_svc.stats.reset() {
-                                view.cnt_stats.last_error = Some(error);
-                            } else {
-                                view.cnt_stats.last_error = None;
-                                view.cnt_stats.refresh_from(&reset_svc);
-                            }
-                            cx.notify();
-                        })),
-                ),
+                .child(action_buttons),
         );
 
     let prev_svc = service.clone();
@@ -400,27 +499,43 @@ pub(super) fn content(
         );
 
     if let Some(cal) = &view.cnt_stats.calendar {
+        let mut month_summary = if is_zh {
+            format!(
+                "本月按键 {} · 点击 {} · 活跃 {} · 记录 {} 天",
+                format_number(cal.total_keys),
+                format_number(cal.total_clicks),
+                format_time(cal.total_active_seconds),
+                cal.days_with_record
+            )
+        } else {
+            format!(
+                "Month: {} keys · {} clicks · {} active · {} days",
+                format_number(cal.total_keys),
+                format_number(cal.total_clicks),
+                format_time(cal.total_active_seconds),
+                cal.days_with_record
+            )
+        };
+        if cal.total_gamepad_presses > 0 || cal.total_gamepad_stick_seconds > 0 {
+            month_summary.push_str(&if is_zh {
+                format!(
+                    " · 手柄 {} · 摇杆 {}",
+                    format_number(cal.total_gamepad_presses),
+                    format_time(cal.total_gamepad_stick_seconds)
+                )
+            } else {
+                format!(
+                    " · {} gp · {} stick",
+                    format_number(cal.total_gamepad_presses),
+                    format_time(cal.total_gamepad_stick_seconds)
+                )
+            });
+        }
         calendar_card = calendar_card.child(
             div()
                 .text_xs()
                 .text_color(tokens.muted)
-                .child(if is_zh {
-                    format!(
-                        "本月按键 {} · 点击 {} · 活跃 {} · 记录 {} 天",
-                        format_number(cal.total_keys),
-                        format_number(cal.total_clicks),
-                        format_time(cal.total_active_seconds),
-                        cal.days_with_record
-                    )
-                } else {
-                    format!(
-                        "Month: {} keys · {} clicks · {} active · {} active days",
-                        format_number(cal.total_keys),
-                        format_number(cal.total_clicks),
-                        format_time(cal.total_active_seconds),
-                        cal.days_with_record
-                    )
-                }),
+                .child(month_summary),
         );
 
         let weekdays = if is_zh {
@@ -454,34 +569,73 @@ pub(super) fn content(
                 } else {
                     tokens.border
                 };
+                let text_color = if cell.intensity >= 3 {
+                    gpui_kit::hsla(0.0, 0.0, 1.0, 1.0)
+                } else {
+                    tokens.text
+                };
+                let sub_color = if cell.intensity >= 3 {
+                    gpui_kit::hsla(0.0, 0.0, 0.94, 0.92)
+                } else {
+                    tokens.muted
+                };
+                let has_km =
+                    cell.key_presses > 0 || cell.mouse_clicks > 0 || cell.active_seconds > 0;
+                let has_gp = cell.gamepad_presses > 0 || cell.gamepad_stick_seconds > 0;
                 let cell_date = cell.date.clone();
                 let opacity = if cell.in_month { 1.0 } else { 0.4 };
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("cnt-cell-{}", cell.date)))
-                        .flex_1()
-                        .h(px(34.0))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(border_color)
-                        .bg(bg)
-                        .opacity(opacity)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(if cell.intensity >= 3 {
-                            gpui_kit::hsla(0.0, 0.0, 1.0, 1.0)
-                        } else {
-                            tokens.text
-                        })
-                        .child(cell.day.to_string())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.cnt_stats.selected_date = Some(cell_date.clone());
-                            cx.notify();
-                        })),
-                );
+
+                let mut inner = div()
+                    .id(SharedString::from(format!("cnt-cell-{}", cell.date)))
+                    .flex_1()
+                    .min_h(px(62.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(bg)
+                    .opacity(opacity)
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cnt_stats.selected_date = Some(cell_date.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(text_color)
+                            .child(cell.day.to_string()),
+                    );
+
+                if has_km || has_gp {
+                    let mut cols = div().flex().gap_1().text_xs();
+                    if has_km {
+                        let km_col = div()
+                            .flex()
+                            .flex_col()
+                            .text_color(sub_color)
+                            .child(format!("键{}", format_number(cell.key_presses)))
+                            .child(format!("鼠{}", format_number(cell.mouse_clicks)))
+                            .child(format!("时{}", format_time(cell.active_seconds)));
+                        cols = cols.child(km_col);
+                    }
+                    if has_gp {
+                        let gp_col = div()
+                            .flex()
+                            .flex_col()
+                            .text_color(sub_color)
+                            .child(format!("柄{}", format_number(cell.gamepad_presses)))
+                            .child(format!("杆{}", format_time(cell.gamepad_stick_seconds)));
+                        cols = cols.child(gp_col);
+                    }
+                    inner = inner.child(cols);
+                }
+
+                row = row.child(inner);
             }
             calendar_card = calendar_card.child(row);
         }
@@ -489,6 +643,38 @@ pub(super) fn content(
         if let Some(selected_date) = selected.as_deref()
             && let Some(cell) = cal.cells.iter().find(|c| c.date == selected_date)
         {
+            let mut detail = if is_zh {
+                format!(
+                    "{}：按键 {} · 点击 {} · 活跃 {}",
+                    cell.date,
+                    format_number(cell.key_presses),
+                    format_number(cell.mouse_clicks),
+                    format_time(cell.active_seconds)
+                )
+            } else {
+                format!(
+                    "{}: {} keys · {} clicks · {} active",
+                    cell.date,
+                    format_number(cell.key_presses),
+                    format_number(cell.mouse_clicks),
+                    format_time(cell.active_seconds)
+                )
+            };
+            if cell.gamepad_presses > 0 || cell.gamepad_stick_seconds > 0 {
+                detail.push_str(&if is_zh {
+                    format!(
+                        " · 手柄 {} · 摇杆 {}",
+                        format_number(cell.gamepad_presses),
+                        format_time(cell.gamepad_stick_seconds)
+                    )
+                } else {
+                    format!(
+                        " · {} gp · {} stick",
+                        format_number(cell.gamepad_presses),
+                        format_time(cell.gamepad_stick_seconds)
+                    )
+                });
+            }
             calendar_card = calendar_card.child(
                 div()
                     .mt_1()
@@ -498,23 +684,7 @@ pub(super) fn content(
                     .py_2()
                     .text_xs()
                     .text_color(tokens.text)
-                    .child(if is_zh {
-                        format!(
-                            "{}：按键 {} · 点击 {} · 活跃 {}",
-                            cell.date,
-                            format_number(cell.key_presses),
-                            format_number(cell.mouse_clicks),
-                            format_time(cell.active_seconds)
-                        )
-                    } else {
-                        format!(
-                            "{}: {} keys · {} clicks · {} active",
-                            cell.date,
-                            format_number(cell.key_presses),
-                            format_number(cell.mouse_clicks),
-                            format_time(cell.active_seconds)
-                        )
-                    }),
+                    .child(detail),
             );
         }
     }
@@ -527,6 +697,14 @@ pub(super) fn content(
         .child(controls_card)
         .child(calendar_card);
 
+    if let Some(notice) = &view.cnt_stats.notice {
+        root = root.child(
+            div()
+                .text_xs()
+                .text_color(tokens.muted)
+                .child(notice.clone()),
+        );
+    }
     if let Some(error) = &view.cnt_stats.last_error {
         root = root.child(
             div()

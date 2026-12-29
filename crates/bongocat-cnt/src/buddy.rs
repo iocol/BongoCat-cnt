@@ -147,6 +147,7 @@ struct InnerState {
     peers: HashMap<String, PeerInfo>,
     hidden_peers: HashSet<String>,
     pending_reactions: VecDeque<BuddyReaction>,
+    last_error: Option<String>,
 }
 
 struct WorkerControl {
@@ -194,6 +195,7 @@ impl BuddyState {
                 peers: HashMap::new(),
                 hidden_peers: HashSet::new(),
                 pending_reactions: VecDeque::new(),
+                last_error: None,
             })),
             stats,
             identity,
@@ -482,6 +484,7 @@ impl BuddyState {
             inner.peers.clear();
             inner.hidden_peers.clear();
             inner.pending_reactions.clear();
+            inner.last_error = None;
             sink(CntEvent::BuddyStatus(make_status(&inner)));
         }
         self.spawn_worker(sink, config, generation, cancel);
@@ -495,6 +498,7 @@ impl BuddyState {
             inner.enabled = false;
             inner.connected = false;
             inner.client_id = None;
+            inner.last_error = None;
             for peer in inner.peers.values_mut() {
                 peer.online = false;
             }
@@ -546,6 +550,20 @@ impl BuddyState {
         let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
         Ok(inner.pending_reactions.drain(..).collect())
     }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.last_error.clone())
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.enabled && !inner.connected)
+    }
 }
 
 type BuddySocket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -580,11 +598,21 @@ fn relay_worker(
                 if let Err(error) = result
                     && !cancel.load(Ordering::SeqCst)
                 {
+                    if let Ok(mut state) = inner.lock()
+                        && state.generation == generation
+                    {
+                        state.last_error = Some(error.clone());
+                    }
                     sink(CntEvent::BuddyError(error));
                 }
             }
             Err(error) => {
                 if !cancel.load(Ordering::SeqCst) {
+                    if let Ok(mut state) = inner.lock()
+                        && state.generation == generation
+                    {
+                        state.last_error = Some(error.clone());
+                    }
                     sink(CntEvent::BuddyError(error));
                 }
             }
@@ -840,6 +868,7 @@ fn publish_connected(
             return None;
         }
         state.connected = true;
+        state.last_error = None;
         state.peers.remove(&client_id);
         state.client_id = Some(client_id);
         Some(make_status(&state))
