@@ -1,0 +1,1187 @@
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::events::{CntEvent, CntEventSink};
+use crate::paths::CntPaths;
+
+pub const STATS_CHANGED_EVENT: &str = "stats:changed";
+
+const WRITE_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(5);
+const STICK_DEAD_ZONE: f32 = 0.05;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsDisplay {
+    pub visible: bool,
+    pub position: String,
+}
+
+impl Default for StatsDisplay {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            position: "bottom-left".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyRecord {
+    pub key_presses: u64,
+    pub mouse_clicks: u64,
+    pub active_seconds: u64,
+    pub gamepad_presses: u64,
+    pub gamepad_stick_seconds: u64,
+}
+
+impl DailyRecord {
+    fn has_activity(&self) -> bool {
+        self.key_presses > 0
+            || self.mouse_clicks > 0
+            || self.active_seconds > 0
+            || self.gamepad_presses > 0
+            || self.gamepad_stick_seconds > 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSnapshot {
+    pub display: StatsDisplay,
+    pub today_date: String,
+    pub today_active_seconds: u64,
+    pub today_key_presses: u64,
+    pub today_mouse_clicks: u64,
+    pub today_gamepad_presses: u64,
+    pub today_gamepad_stick_seconds: u64,
+    pub last_key_presses: u64,
+    pub last_mouse_clicks: u64,
+    pub last_gamepad_presses: u64,
+    pub daily_records: BTreeMap<String, DailyRecord>,
+}
+
+impl StatsSnapshot {
+    fn empty(today: String) -> Self {
+        let mut daily_records = BTreeMap::new();
+        daily_records.insert(today.clone(), DailyRecord::default());
+        Self {
+            display: StatsDisplay::default(),
+            today_date: today,
+            today_active_seconds: 0,
+            today_key_presses: 0,
+            today_mouse_clicks: 0,
+            today_gamepad_presses: 0,
+            today_gamepad_stick_seconds: 0,
+            last_key_presses: 0,
+            last_mouse_clicks: 0,
+            last_gamepad_presses: 0,
+            daily_records,
+        }
+    }
+
+    fn current_record(&self) -> DailyRecord {
+        DailyRecord {
+            key_presses: self.today_key_presses,
+            mouse_clicks: self.today_mouse_clicks,
+            active_seconds: self.today_active_seconds,
+            gamepad_presses: self.today_gamepad_presses,
+            gamepad_stick_seconds: self.today_gamepad_stick_seconds,
+        }
+    }
+
+    fn set_current_record(&mut self, record: DailyRecord) {
+        self.today_key_presses = record.key_presses;
+        self.today_mouse_clicks = record.mouse_clicks;
+        self.today_active_seconds = record.active_seconds;
+        self.today_gamepad_presses = record.gamepad_presses;
+        self.today_gamepad_stick_seconds = record.gamepad_stick_seconds;
+    }
+
+    fn refresh_last_record(&mut self) {
+        let latest = self
+            .daily_records
+            .range(..self.today_date.clone())
+            .rev()
+            .find_map(|(_, record)| record.has_activity().then(|| record.clone()));
+        if let Some(record) = latest {
+            self.last_key_presses = record.key_presses;
+            self.last_mouse_clicks = record.mouse_clicks;
+            self.last_gamepad_presses = record.gamepad_presses;
+        }
+    }
+}
+
+
+/// Lightweight summary (~120 bytes) pushed on stats changes without serializing `daily_records`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSummary {
+    pub display: StatsDisplay,
+    pub today_date: String,
+    pub today_active_seconds: u64,
+    pub today_key_presses: u64,
+    pub today_mouse_clicks: u64,
+    pub today_gamepad_presses: u64,
+    pub today_gamepad_stick_seconds: u64,
+    pub last_key_presses: u64,
+    pub last_mouse_clicks: u64,
+    pub last_gamepad_presses: u64,
+}
+
+impl StatsSnapshot {
+    pub fn summary(&self) -> StatsSummary {
+        StatsSummary {
+            display: self.display.clone(),
+            today_date: self.today_date.clone(),
+            today_active_seconds: self.today_active_seconds,
+            today_key_presses: self.today_key_presses,
+            today_mouse_clicks: self.today_mouse_clicks,
+            today_gamepad_presses: self.today_gamepad_presses,
+            today_gamepad_stick_seconds: self.today_gamepad_stick_seconds,
+            last_key_presses: self.last_key_presses,
+            last_mouse_clicks: self.last_mouse_clicks,
+            last_gamepad_presses: self.last_gamepad_presses,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyStats {
+    #[serde(default)]
+    display: Option<StatsDisplay>,
+    #[serde(default)]
+    today_date: String,
+    #[serde(default)]
+    today_active_seconds: u64,
+    #[serde(default)]
+    today_key_presses: u64,
+    #[serde(default)]
+    today_mouse_clicks: u64,
+    #[serde(default)]
+    today_gamepad_presses: u64,
+    #[serde(default)]
+    today_gamepad_stick_seconds: u64,
+    #[serde(default)]
+    last_key_presses: u64,
+    #[serde(default)]
+    last_mouse_clicks: u64,
+    #[serde(default)]
+    last_gamepad_presses: u64,
+    #[serde(default)]
+    daily_records: BTreeMap<String, DailyRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationManifest {
+    imported_at: String,
+    source: String,
+    source_sha256: String,
+    source_bytes: u64,
+    backup: String,
+    status: String,
+    validation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct StatsStore {
+    connection: Connection,
+}
+
+impl StatsStore {
+    fn open(path: &Path) -> Result<Self, String> {
+        let connection = Connection::open(path).map_err(db_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(db_error)?;
+        let store = Self { connection };
+        store.create_schema().map_err(db_error)?;
+        Ok(store)
+    }
+
+    fn open_candidate(path: &Path) -> Result<Self, String> {
+        let connection = Connection::open(path).map_err(db_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(db_error)?;
+        let store = Self { connection };
+        store.create_schema().map_err(db_error)?;
+        Ok(store)
+    }
+
+    fn create_schema(&self) -> rusqlite::Result<()> {
+        self.connection.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daily_stats (
+                date TEXT PRIMARY KEY,
+                key_presses INTEGER NOT NULL CHECK (key_presses >= 0),
+                mouse_clicks INTEGER NOT NULL CHECK (mouse_clicks >= 0),
+                active_seconds INTEGER NOT NULL CHECK (active_seconds >= 0),
+                gamepad_presses INTEGER NOT NULL CHECK (gamepad_presses >= 0),
+                gamepad_stick_seconds INTEGER NOT NULL CHECK (gamepad_stick_seconds >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>, String> {
+        self.connection
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn integrity_ok(&self) -> Result<bool, String> {
+        let result: String = self
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(db_error)?;
+        Ok(result.eq_ignore_ascii_case("ok"))
+    }
+
+    fn load_snapshot(&self) -> Result<StatsSnapshot, String> {
+        let today_fallback = local_day();
+        let today_date = self
+            .connection
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'today_date'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .filter(|date| validate_day(date).is_ok())
+            .unwrap_or(today_fallback);
+
+        let mut snapshot = StatsSnapshot::empty(today_date.clone());
+        snapshot.display = self.load_display()?;
+        snapshot.last_key_presses = self.load_u64("last_key_presses")?;
+        snapshot.last_mouse_clicks = self.load_u64("last_mouse_clicks")?;
+        snapshot.last_gamepad_presses = self.load_u64("last_gamepad_presses")?;
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT date, key_presses, mouse_clicks, active_seconds,
+                        gamepad_presses, gamepad_stick_seconds
+                 FROM daily_stats ORDER BY date",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    DailyRecord {
+                        key_presses: row.get(1)?,
+                        mouse_clicks: row.get(2)?,
+                        active_seconds: row.get(3)?,
+                        gamepad_presses: row.get(4)?,
+                        gamepad_stick_seconds: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(db_error)?;
+
+        let mut records = BTreeMap::new();
+        for row in rows {
+            let (date, record) = row.map_err(db_error)?;
+            validate_day(&date)?;
+            records.insert(date, record);
+        }
+        if let Some(record) = records.get(&today_date).cloned() {
+            snapshot.set_current_record(record);
+        } else {
+            records.insert(today_date.clone(), DailyRecord::default());
+        }
+        snapshot.daily_records = records;
+        snapshot.refresh_last_record();
+        Ok(snapshot)
+    }
+
+    fn load_display(&self) -> Result<StatsDisplay, String> {
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'display'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(value) = value else {
+            return Ok(StatsDisplay::default());
+        };
+        let display: StatsDisplay =
+            serde_json::from_str(&value).map_err(|error| format!("invalid stats display: {error}"))?;
+        if valid_position(&display.position) {
+            Ok(display)
+        } else {
+            Ok(StatsDisplay::default())
+        }
+    }
+
+    fn load_u64(&self, key: &str) -> Result<u64, String> {
+        self.connection
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid {key}: {error}"))
+            })
+            .transpose()
+            .map(|value| value.unwrap_or(0))
+    }
+
+    fn save(
+        &mut self,
+        snapshot: &StatsSnapshot,
+        dirty_dates: &BTreeSet<String>,
+        state_dirty: bool,
+        reset_all: bool,
+    ) -> Result<(), String> {
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        if reset_all {
+            transaction
+                .execute("DELETE FROM daily_stats", [])
+                .map_err(db_error)?;
+        }
+
+        {
+            let mut statement = transaction
+                .prepare(
+                    "INSERT INTO daily_stats
+                     (date, key_presses, mouse_clicks, active_seconds, gamepad_presses, gamepad_stick_seconds)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(date) DO UPDATE SET
+                        key_presses = excluded.key_presses,
+                        mouse_clicks = excluded.mouse_clicks,
+                        active_seconds = excluded.active_seconds,
+                        gamepad_presses = excluded.gamepad_presses,
+                        gamepad_stick_seconds = excluded.gamepad_stick_seconds",
+                )
+                .map_err(db_error)?;
+            let dates: Box<dyn Iterator<Item = &String>> = if reset_all {
+                Box::new(snapshot.daily_records.keys())
+            } else {
+                Box::new(dirty_dates.iter())
+            };
+            for date in dates {
+                let Some(record) = snapshot.daily_records.get(date) else {
+                    continue;
+                };
+                statement
+                    .execute(params![
+                        date,
+                        to_i64(record.key_presses)?,
+                        to_i64(record.mouse_clicks)?,
+                        to_i64(record.active_seconds)?,
+                        to_i64(record.gamepad_presses)?,
+                        to_i64(record.gamepad_stick_seconds)?,
+                    ])
+                    .map_err(db_error)?;
+            }
+        }
+
+        if state_dirty || reset_all {
+            let values = [
+                ("today_date", snapshot.today_date.clone()),
+                ("last_key_presses", snapshot.last_key_presses.to_string()),
+                ("last_mouse_clicks", snapshot.last_mouse_clicks.to_string()),
+                ("last_gamepad_presses", snapshot.last_gamepad_presses.to_string()),
+                (
+                    "display",
+                    serde_json::to_string(&snapshot.display)
+                        .map_err(|error| format!("encode display: {error}"))?,
+                ),
+            ];
+            for (key, value) in values {
+                transaction
+                    .execute(
+                        "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, value],
+                    )
+                    .map_err(db_error)?;
+            }
+        }
+
+        transaction.commit().map_err(db_error)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StatsInput {
+    KeyPress,
+    MouseClick,
+    GamepadButton,
+}
+
+struct StatsCore {
+    store: StatsStore,
+    snapshot: StatsSnapshot,
+    dirty_dates: BTreeSet<String>,
+    state_dirty: bool,
+    reset_all: bool,
+    last_activity: Option<Instant>,
+    last_stick_activity: Option<Instant>,
+    stick_values: HashMap<String, f32>,
+    revision: u64,
+    last_flush: Instant,
+}
+
+impl StatsCore {
+    fn open(
+        db_path: &Path,
+        legacy_path: &Path,
+        backup_dir: &Path,
+    ) -> Result<Self, String> {
+        let (store, snapshot) = open_or_migrate(db_path, legacy_path, backup_dir)?;
+        let now = Instant::now();
+        let mut core = Self {
+            store,
+            snapshot,
+            dirty_dates: BTreeSet::new(),
+            state_dirty: false,
+            reset_all: false,
+            last_activity: None,
+            last_stick_activity: None,
+            stick_values: HashMap::new(),
+            revision: 1,
+            last_flush: now,
+        };
+        core.ensure_day(&local_day(), now);
+        Ok(core)
+    }
+
+    fn open_quarantine(
+        db_path: &Path,
+        backup_dir: &Path,
+        migration_error: &str,
+    ) -> Result<Self, String> {
+        let legacy_path = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("tauri-plugin-pinia")
+            .join("stats.json");
+        mark_migration_failed(backup_dir, &legacy_path, migration_error);
+
+        if db_path.exists() {
+            let preserved = db_path.with_extension(format!(
+                "recovery-{}-{}.sqlite3",
+                std::process::id(),
+                timestamp()
+            ));
+            fs::rename(db_path, &preserved).map_err(fs_error)?;
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                if sidecar.exists() {
+                    let preserved_sidecar = PathBuf::from(format!("{}{suffix}", preserved.display()));
+                    let _ = fs::rename(sidecar, preserved_sidecar);
+                }
+            }
+        }
+
+        let mut store = StatsStore::open(db_path)?;
+        let snapshot = StatsSnapshot::empty(local_day());
+        let dates: BTreeSet<String> = snapshot.daily_records.keys().cloned().collect();
+        store.save(&snapshot, &dates, true, true)?;
+        store.set_meta("legacy_migration", "failed-safe")?;
+        store.set_meta("migration_error", migration_error)?;
+        store.set_meta("schema_version", "1")?;
+        let now = Instant::now();
+        Ok(Self {
+            store,
+            snapshot,
+            dirty_dates: BTreeSet::new(),
+            state_dirty: false,
+            reset_all: false,
+            last_activity: None,
+            last_stick_activity: None,
+            stick_values: HashMap::new(),
+            revision: 1,
+            last_flush: now,
+        })
+    }
+
+    fn ensure_day(&mut self, date: &str, _now: Instant) {
+        let date = validate_day(date)
+            .map(|_| date.to_string())
+            .unwrap_or_else(|_| local_day());
+        if self.snapshot.today_date == date {
+            return;
+        }
+
+        if !self.snapshot.today_date.is_empty() {
+            let previous = self.snapshot.current_record();
+            self.snapshot
+                .daily_records
+                .insert(self.snapshot.today_date.clone(), previous);
+            self.dirty_dates.insert(self.snapshot.today_date.clone());
+        }
+
+        let record = self
+            .snapshot
+            .daily_records
+            .get(&date)
+            .cloned()
+            .unwrap_or_default();
+        self.snapshot.set_current_record(record.clone());
+        self.snapshot.daily_records.insert(date.to_string(), record);
+        self.snapshot.today_date = date.to_string();
+        self.snapshot.refresh_last_record();
+        self.dirty_dates.insert(date.to_string());
+        self.state_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn record(&mut self, input: StatsInput, date: &str, now: Instant) {
+        self.ensure_day(date, now);
+        match input {
+            StatsInput::KeyPress => self.snapshot.today_key_presses += 1,
+            StatsInput::MouseClick => self.snapshot.today_mouse_clicks += 1,
+            StatsInput::GamepadButton => self.snapshot.today_gamepad_presses += 1,
+        }
+        self.last_activity = Some(now);
+        self.mark_today_changed();
+    }
+
+    fn record_axis(&mut self, name: &str, value: f32, date: &str, now: Instant) {
+        if !is_stick_axis(name) {
+            return;
+        }
+        self.ensure_day(date, now);
+        self.stick_values.insert(name.to_string(), value);
+        if self.stick_values.values().any(|value| value.abs() > STICK_DEAD_ZONE) {
+            self.last_stick_activity = Some(now);
+            self.last_activity = Some(now);
+        } else {
+            self.last_stick_activity = None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn tick(&mut self, date: &str, now: Instant, force_flush: bool) -> Result<(), String> {
+        self.ensure_day(date, now);
+        let mut changed = false;
+
+        if self
+            .last_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < ACTIVITY_WINDOW)
+        {
+            self.snapshot.today_active_seconds += 1;
+            changed = true;
+        }
+        if self
+            .last_stick_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < ACTIVITY_WINDOW)
+        {
+            self.snapshot.today_gamepad_stick_seconds += 1;
+            changed = true;
+        }
+        if changed {
+            self.mark_today_changed();
+        }
+
+        if force_flush
+            || (self.has_pending_changes()
+                && now.duration_since(self.last_flush) >= WRITE_BATCH_INTERVAL)
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn mark_today_changed(&mut self) {
+        let today = self.snapshot.today_date.clone();
+        self.snapshot
+            .daily_records
+            .insert(today.clone(), self.snapshot.current_record());
+        self.dirty_dates.insert(today);
+        self.state_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn has_pending_changes(&self) -> bool {
+        self.reset_all || self.state_dirty || !self.dirty_dates.is_empty()
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        if !self.has_pending_changes() {
+            return Ok(());
+        }
+        let today = self.snapshot.today_date.clone();
+        self.snapshot
+            .daily_records
+            .insert(today.clone(), self.snapshot.current_record());
+        self.dirty_dates.insert(today);
+        self.store.save(
+            &self.snapshot,
+            &self.dirty_dates,
+            self.state_dirty,
+            self.reset_all,
+        )?;
+        self.dirty_dates.clear();
+        self.state_dirty = false;
+        self.reset_all = false;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    fn reset(&mut self, now: Instant) -> Result<(), String> {
+        let today = local_day();
+        self.snapshot = StatsSnapshot::empty(today);
+        self.dirty_dates.clear();
+        self.reset_all = true;
+        self.state_dirty = true;
+        self.last_activity = None;
+        self.last_stick_activity = None;
+        self.stick_values.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.flush()?;
+        self.last_flush = now;
+        Ok(())
+    }
+
+    fn set_display(&mut self, display: StatsDisplay) -> Result<(), String> {
+        if !valid_position(&display.position) {
+            return Err("invalid stats display position".into());
+        }
+        if self.snapshot.display == display {
+            return Ok(());
+        }
+        self.snapshot.display = display;
+        self.state_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        self.flush()
+    }
+}
+
+#[derive(Clone)]
+pub struct StatsState {
+    core: Arc<Mutex<StatsCore>>,
+}
+
+impl StatsState {
+    pub fn initialize(paths: &CntPaths, sink: CntEventSink) -> Result<Self, String> {
+        let core = match StatsCore::open(&paths.stats_db, &paths.legacy_stats_json, &paths.stats_backup_dir) {
+            Ok(core) => core,
+            Err(error) => {
+                eprintln!("[stats] migration stopped; entering safe recovery mode: {error}");
+                StatsCore::open_quarantine(&paths.stats_db, &paths.stats_backup_dir, &error)?
+            }
+        };
+        let state = Self {
+            core: Arc::new(Mutex::new(core)),
+        };
+        spawn_stats_worker(sink, state.clone());
+        Ok(state)
+    }
+
+    fn record(&self, input: StatsInput) {
+        let now = Instant::now();
+        if let Ok(mut core) = self.core.lock() {
+            core.record(input, &local_day(), now);
+        }
+    }
+
+    fn record_axis(&self, name: &str, value: f32) {
+        let now = Instant::now();
+        if let Ok(mut core) = self.core.lock() {
+            core.record_axis(name, value, &local_day(), now);
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<StatsSnapshot, String> {
+        self.core
+            .lock()
+            .map(|core| core.snapshot.clone())
+            .map_err(|_| "stats state lock poisoned".to_string())
+    }
+
+    pub fn flush(&self) -> Result<(), String> {
+        self.core
+            .lock()
+            .map_err(|_| "stats state lock poisoned".to_string())?
+            .flush()
+    }
+
+    pub fn summary(&self) -> Result<StatsSummary, String> {
+        self.core
+            .lock()
+            .map(|c| c.snapshot.summary())
+            .map_err(|_| "stats state lock poisoned".to_string())
+    }
+
+    pub fn reset(&self) -> Result<StatsSnapshot, String> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| "stats state lock poisoned".to_string())?;
+        core.reset(Instant::now())?;
+        Ok(core.snapshot.clone())
+    }
+
+    pub fn set_display(&self, display: StatsDisplay) -> Result<StatsSnapshot, String> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| "stats state lock poisoned".to_string())?;
+        core.set_display(display)?;
+        Ok(core.snapshot.clone())
+    }
+
+    pub fn export_json(&self) -> Result<String, String> {
+        let snapshot = self.snapshot()?;
+        serde_json::to_string_pretty(&snapshot)
+            .map_err(|error| format!("encode stats snapshot: {error}"))
+    }
+
+    pub fn record_key_press(&self) {
+        self.record(StatsInput::KeyPress);
+    }
+
+    pub fn record_mouse_click(&self) {
+        self.record(StatsInput::MouseClick);
+    }
+
+    pub fn record_gamepad_press(&self) {
+        self.record(StatsInput::GamepadButton);
+    }
+
+    pub fn record_gamepad_axis(&self, name: &str, value: f32) {
+        self.record_axis(name, value);
+    }
+
+    pub fn today_for_buddy(&self) -> Result<crate::buddy::TodayStats, String> {
+        let snapshot = self.snapshot()?;
+        Ok(crate::buddy::TodayStats {
+            key_presses: snapshot.today_key_presses,
+            mouse_clicks: snapshot.today_mouse_clicks,
+            active_sec: snapshot.today_active_seconds,
+        })
+    }
+}
+
+fn spawn_stats_worker(sink: CntEventSink, state: StatsState) {
+    thread::Builder::new()
+        .name("bongocat-stats-worker".into())
+        .spawn(move || {
+            let mut last_tick = Instant::now();
+            let mut emitted_revision = 0_u64;
+
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                let now = Instant::now();
+                let should_tick = now.duration_since(last_tick) >= Duration::from_secs(1);
+                if should_tick {
+                    last_tick = now;
+                    if let Ok(mut core) = state.core.lock() {
+                        if let Err(error) = core.tick(&local_day(), now, false) {
+                        }
+                    }
+                }
+
+                let payload = state.core.lock().ok().and_then(|core| {
+                    let revision = core.revision;
+                    (revision != emitted_revision).then(|| {
+                        emitted_revision = revision;
+                        core.snapshot.summary()
+                    })
+                });
+                if let Some(summary) = payload {
+                    sink(CntEvent::StatsToday(summary));
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "bongo-cat-stats-{}-{}-{}",
+            name,
+            std::process::id(),
+            sequence
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn open_core(name: &str, legacy: Option<&str>) -> StatsCore {
+        open_core_with_paths(name, legacy).0
+    }
+
+    fn open_core_with_paths(name: &str, legacy: Option<&str>) -> (StatsCore, PathBuf) {
+        let dir = temp_dir(name);
+        let legacy_path = dir.join("stats.json");
+        if let Some(legacy) = legacy {
+            fs::write(&legacy_path, legacy).unwrap();
+        }
+        let core = StatsCore::open(
+            &dir.join("stats.sqlite3"),
+            &legacy_path,
+            &dir.join("backup"),
+        )
+        .unwrap();
+        (core, dir)
+    }
+
+    #[test]
+    fn migrates_legacy_records_and_creates_checksum_manifest() {
+        let legacy = r#"{
+          "display":{"visible":true,"position":"bottom-right"},
+          "todayDate":"2026-12-28",
+          "todayActiveSeconds":321,
+          "todayKeyPresses":123,
+          "todayMouseClicks":45,
+          "todayGamepadPresses":6,
+          "todayGamepadStickSeconds":7,
+          "lastKeyPresses":9,
+          "lastMouseClicks":8,
+          "lastGamepadPresses":2,
+          "dailyRecords":{
+            "2026-12-27":{"keyPresses":11,"mouseClicks":12,"activeSeconds":13,"gamepadPresses":14,"gamepadStickSeconds":15},
+            "2026-12-28":{"keyPresses":1,"mouseClicks":1,"activeSeconds":1,"gamepadPresses":1,"gamepadStickSeconds":1}
+          }
+        }"#;
+        let (core, dir) = open_core_with_paths("migration", Some(legacy));
+        assert_eq!(core.snapshot.today_key_presses, 123);
+        assert_eq!(core.snapshot.today_mouse_clicks, 45);
+        assert_eq!(core.snapshot.daily_records["2026-12-27"].gamepad_stick_seconds, 15);
+        assert_eq!(core.snapshot.daily_records["2026-12-28"].key_presses, 123);
+        assert_eq!(core.snapshot.display.position, "bottom-right");
+
+        drop(core);
+        let manifest_path = dir.join("backup").join("manifest.json");
+        let mut interrupted_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        interrupted_manifest["status"] = "backup-created".into();
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&interrupted_manifest).unwrap(),
+        )
+        .unwrap();
+        let reopened = StatsCore::open(
+            &dir.join("stats.sqlite3"),
+            &dir.join("stats.json"),
+            &dir.join("backup"),
+        )
+        .unwrap();
+        assert_eq!(reopened.snapshot.today_key_presses, 123);
+        drop(reopened);
+
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(&manifest_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["sourceSha256"].as_str().unwrap().len(), 64);
+        assert_eq!(manifest["status"], "complete");
+        assert_eq!(
+            fs::read(dir.join("backup").join("stats.json")).unwrap(),
+            fs::read(dir.join("stats.json")).unwrap()
+        );
+    }
+
+    #[test]
+    fn restores_last_record_from_latest_non_empty_history() {
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let two_days_ago = yesterday.pred_opt().unwrap();
+        let legacy = serde_json::json!({
+          "display":{"visible":true,"position":"bottom-left"},
+          "todayDate": today.to_string(),
+          "todayActiveSeconds": 3,
+          "todayKeyPresses": 4,
+          "todayMouseClicks": 5,
+          "todayGamepadPresses": 0,
+          "todayGamepadStickSeconds": 0,
+          "lastKeyPresses": 0,
+          "lastMouseClicks": 0,
+          "lastGamepadPresses": 0,
+          "dailyRecords": {
+            two_days_ago.to_string(): {
+              "keyPresses": 101,
+              "mouseClicks": 102,
+              "activeSeconds": 103,
+              "gamepadPresses": 104,
+              "gamepadStickSeconds": 105
+            },
+            yesterday.to_string(): {
+              "keyPresses": 0,
+              "mouseClicks": 0,
+              "activeSeconds": 0,
+              "gamepadPresses": 0,
+              "gamepadStickSeconds": 0
+            },
+            today.to_string(): {
+              "keyPresses": 4,
+              "mouseClicks": 5,
+              "activeSeconds": 3,
+              "gamepadPresses": 0,
+              "gamepadStickSeconds": 0
+            }
+          }
+        })
+        .to_string();
+        let (core, dir) = open_core_with_paths("last-record-migration", Some(&legacy));
+        assert_eq!(core.snapshot.last_key_presses, 101);
+        assert_eq!(core.snapshot.last_mouse_clicks, 102);
+        assert_eq!(core.snapshot.last_gamepad_presses, 104);
+        drop(core);
+
+        {
+            let connection = Connection::open(dir.join("stats.sqlite3")).unwrap();
+            connection
+                .execute(
+                    "UPDATE app_state SET value = '0'
+                     WHERE key IN ('last_key_presses', 'last_mouse_clicks', 'last_gamepad_presses')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let reopened = StatsCore::open(
+            &dir.join("stats.sqlite3"),
+            &dir.join("stats.json"),
+            &dir.join("backup"),
+        )
+        .unwrap();
+        assert_eq!(reopened.snapshot.last_key_presses, 101);
+        assert_eq!(reopened.snapshot.last_mouse_clicks, 102);
+        assert_eq!(reopened.snapshot.last_gamepad_presses, 104);
+    }
+
+    #[test]
+    fn invalid_legacy_data_is_backed_up_before_quarantine() {
+        let dir = temp_dir("invalid");
+        let legacy = r#"{
+          "todayDate":"not-a-date",
+          "dailyRecords":{}
+        }"#;
+        let legacy_path = dir.join("stats.json");
+        fs::write(&legacy_path, legacy).unwrap();
+        let result = StatsCore::open(
+            &dir.join("stats.sqlite3"),
+            &legacy_path,
+            &dir.join("backup"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(dir.join("backup").join("stats.json")).unwrap(),
+            legacy.as_bytes()
+        );
+
+        let quarantined = StatsCore::open_quarantine(
+            &dir.join("stats.sqlite3"),
+            &dir.join("backup"),
+            "invalid legacy date",
+        )
+        .unwrap();
+        assert_eq!(quarantined.snapshot.today_key_presses, 0);
+        assert_eq!(
+            quarantined.store.meta("legacy_migration").unwrap().as_deref(),
+            Some("failed-safe")
+        );
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join("backup").join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["status"], "failed-safe");
+        assert!(manifest["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn malformed_json_is_preserved_before_parsing() {
+        let dir = temp_dir("malformed");
+        let legacy_path = dir.join("stats.json");
+        fs::write(&legacy_path, b"{not json").unwrap();
+        let result = StatsCore::open(
+            &dir.join("stats.sqlite3"),
+            &legacy_path,
+            &dir.join("backup"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(dir.join("backup").join("stats.json")).unwrap(),
+            b"{not json"
+        );
+    }
+
+    #[test]
+    fn batches_and_reloads_without_losing_counts() {
+        let dir = temp_dir("persistence");
+        let db = dir.join("stats.sqlite3");
+        let legacy = dir.join("stats.json");
+        let backup = dir.join("backup");
+        let now = Instant::now();
+        {
+            let mut core = StatsCore::open(&db, &legacy, &backup).unwrap();
+            for _ in 0..5 {
+                core.record(StatsInput::KeyPress, "2026-12-28", now);
+            }
+            core.record(StatsInput::MouseClick, "2026-12-28", now);
+            core.record(StatsInput::GamepadButton, "2026-12-28", now);
+            core.flush().unwrap();
+        }
+        let reopened = StatsCore::open(&db, &legacy, &backup).unwrap();
+        assert_eq!(reopened.snapshot.today_key_presses, 5);
+        assert_eq!(reopened.snapshot.today_mouse_clicks, 1);
+        assert_eq!(reopened.snapshot.today_gamepad_presses, 1);
+    }
+
+    #[test]
+    fn rolls_day_and_preserves_previous_totals() {
+        let mut core = open_core("rollover", None);
+        let now = Instant::now();
+        core.ensure_day("2026-12-28", now);
+        core.record(StatsInput::KeyPress, "2026-12-28", now);
+        core.record(StatsInput::MouseClick, "2026-12-28", now);
+        core.ensure_day("2026-12-29", now);
+        assert_eq!(core.snapshot.today_date, "2026-12-29");
+        assert_eq!(core.snapshot.today_key_presses, 0);
+        assert_eq!(core.snapshot.last_key_presses, 1);
+        assert_eq!(core.snapshot.last_mouse_clicks, 1);
+        assert_eq!(core.snapshot.daily_records["2026-12-28"].key_presses, 1);
+
+        core.ensure_day("2026-12-30", now);
+        assert_eq!(core.snapshot.today_date, "2026-12-30");
+        assert_eq!(core.snapshot.last_key_presses, 1);
+        assert_eq!(core.snapshot.last_mouse_clicks, 1);
+    }
+
+    #[test]
+    fn accumulates_active_and_stick_seconds_on_tick() {
+        let mut core = open_core("activity", None);
+        let now = Instant::now();
+        core.ensure_day("2026-12-28", now);
+        core.record(StatsInput::KeyPress, "2026-12-28", now);
+        core.record_axis("LeftStickX", 0.8, "2026-12-28", now);
+        core.tick("2026-12-28", now + Duration::from_secs(1), false)
+            .unwrap();
+        assert_eq!(core.snapshot.today_active_seconds, 1);
+        assert_eq!(core.snapshot.today_gamepad_stick_seconds, 1);
+        core.record_axis("LeftStickX", 0.0, "2026-12-28", now + Duration::from_secs(2));
+        core.tick("2026-12-28", now + Duration::from_secs(2), false)
+            .unwrap();
+        assert_eq!(core.snapshot.today_gamepad_stick_seconds, 1);
+    }
+
+    #[test]
+    fn reset_and_display_settings_survive_reopen() {
+        let dir = temp_dir("reset-display");
+        let db = dir.join("stats.sqlite3");
+        let legacy = dir.join("stats.json");
+        let backup = dir.join("backup");
+        let now = Instant::now();
+        {
+            let mut core = StatsCore::open(&db, &legacy, &backup).unwrap();
+            core.record(StatsInput::KeyPress, "2026-12-28", now);
+            core.record(StatsInput::MouseClick, "2026-12-28", now);
+            core.reset(now).unwrap();
+            core.set_display(StatsDisplay {
+                visible: false,
+                position: "top-right".into(),
+            })
+            .unwrap();
+        }
+        let reopened = StatsCore::open(&db, &legacy, &backup).unwrap();
+        assert_eq!(reopened.snapshot.today_key_presses, 0);
+        assert_eq!(reopened.snapshot.today_mouse_clicks, 0);
+        assert_eq!(reopened.snapshot.display.visible, false);
+        assert_eq!(reopened.snapshot.display.position, "top-right");
+    }
+
+    #[test]
+    fn day_rollovers_use_local_calendar_labels_across_dst_boundaries() {
+        let mut core = open_core("calendar", None);
+        let now = Instant::now();
+        core.ensure_day("2026-03-08", now);
+        core.record(StatsInput::KeyPress, "2026-03-08", now);
+        core.ensure_day("2026-03-09", now);
+        core.record(StatsInput::KeyPress, "2026-03-09", now);
+        core.ensure_day("2026-11-01", now);
+        core.record(StatsInput::KeyPress, "2026-11-01", now);
+        core.ensure_day("2026-11-02", now);
+
+        assert_eq!(core.snapshot.daily_records["2026-03-08"].key_presses, 1);
+        assert_eq!(core.snapshot.daily_records["2026-03-09"].key_presses, 1);
+        assert_eq!(core.snapshot.daily_records["2026-11-01"].key_presses, 1);
+        assert_eq!(core.snapshot.today_date, "2026-11-02");
+        assert_eq!(core.snapshot.last_key_presses, 1);
+    }
+
+    #[test]
+    fn same_instant_uses_the_active_timezone_and_dst_offset_for_its_date() {
+        use chrono::{FixedOffset, TimeZone, Utc};
+
+        let instant = Utc
+            .with_ymd_and_hms(2026, 3, 9, 7, 30, 0)
+            .single()
+            .unwrap();
+        let utc_plus_nine = instant.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap());
+        let pacific_standard = instant.with_timezone(&FixedOffset::west_opt(8 * 3600).unwrap());
+        let pacific_daylight = instant.with_timezone(&FixedOffset::west_opt(7 * 3600).unwrap());
+
+        assert_eq!(day_label(&utc_plus_nine), "2026-03-09");
+        assert_eq!(day_label(&pacific_standard), "2026-03-08");
+        assert_eq!(day_label(&pacific_daylight), "2026-03-09");
+    }
+
+}

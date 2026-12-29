@@ -59,7 +59,8 @@ use input_state::{InputDisposition, InputState};
 pub use input_state::{InputSnapshot, ModelInputSnapshot};
 pub use owner::RuntimeOwner;
 pub use pacing::{
-    FramePacer, MonotonicClock, frame_interval_for_maximum_fps, frame_interval_for_runtime,
+    FramePacer, IDLE_OVERLAY_FRAME_INTERVAL, IDLE_TIMEOUT, MonotonicClock,
+    frame_interval_for_idle_state, frame_interval_for_maximum_fps, frame_interval_for_runtime,
 };
 pub use random_behavior::{
     DEFAULT_RANDOM_BEHAVIOR_INTERVAL_SECONDS, MAXIMUM_RANDOM_BEHAVIOR_INTERVAL_SECONDS,

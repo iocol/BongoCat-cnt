@@ -10,6 +10,7 @@ members = [
     "crates/bongocat-live2d-render",
     "crates/bongocat-model-store",
     "crates/bongocat-config",
+    "crates/bongocat-cnt",
     "crates/bongocat-live2d",
     "crates/bongocat-log",
     "crates/bongocat-model",
@@ -89,6 +90,7 @@ windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globaliz
 zip = { version = "=9.0.2", default-features = false, features = ["deflate-flate2"] }
 
 bongocat-config = { path = "crates/bongocat-config" }
+bongocat-cnt = { path = "crates/bongocat-cnt" }
 bongocat-input = { path = "crates/bongocat-input" }
 bongocat-ui-protocol = { path = "crates/bongocat-ui-protocol" }
 bongocat-live2d-playback = { path = "crates/bongocat-live2d-playback" }

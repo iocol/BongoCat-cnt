@@ -1,0 +1,66 @@
+name: BongoCat-cnt Windows Cloud Build
+
+on:
+  push:
+    branches:
+      - "feat/**"
+      - "main"
+      - "master"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x64:
+    name: Test & Build Windows x64 Portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Ensure pinned target is installed
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run bongocat-cnt unit tests
+        run: cargo test -p bongocat-cnt
+
+      - name: Clippy check bongocat-cnt
+        run: cargo clippy -p bongocat-cnt --all-targets -- -D warnings
+
+      - name: Run runtime pacing tests
+        run: cargo test -p bongocat-runtime -- pacing
+
+      - name: Build release binary (bongocat-app)
+        run: cargo build --release -p bongocat-app --features production
+
+      - name: Package portable Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "dist-portable"
+          if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "target\release\bongocat-app.exe" "$out\bongocat-app.exe"
+          Copy-Item -Recurse "resources" "$out\resources"
+          Compress-Archive -Path "$out\*" -DestinationPath "BongoCat-cnt-v3-windows-x64.zip" -Force
+          Get-Item "BongoCat-cnt-v3-windows-x64.zip" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+
+      - name: Upload Windows x64 portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BongoCat-cnt-v3-windows-x64
+          path: BongoCat-cnt-v3-windows-x64.zip
+          retention-days: 14
+          if-no-files-found: error

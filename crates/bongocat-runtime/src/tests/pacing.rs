@@ -253,3 +253,24 @@ fn idle_hide_delay_converts_whole_seconds_to_the_frame_clock() {
     );
     assert!(idle_hide_delay_ms(u32::MAX) > MAXIMUM_HIDE_ON_IDLE_DELAY_MS);
 }
+
+#[test]
+fn idle_state_pacing_throttles_to_one_hz_after_timeout_or_when_hidden() {
+    assert_eq!(
+        frame_interval_for_idle_state(60, true, Duration::from_secs(0)),
+        frame_interval_for_maximum_fps(60)
+    );
+    assert_eq!(
+        frame_interval_for_idle_state(60, true, IDLE_TIMEOUT - Duration::from_millis(1)),
+        frame_interval_for_maximum_fps(60)
+    );
+    assert_eq!(
+        frame_interval_for_idle_state(60, true, IDLE_TIMEOUT),
+        Some(IDLE_OVERLAY_FRAME_INTERVAL)
+    );
+    assert_eq!(
+        frame_interval_for_idle_state(60, false, Duration::from_secs(0)),
+        Some(IDLE_OVERLAY_FRAME_INTERVAL)
+    );
+    assert!(frame_interval_for_idle_state(MINIMUM_FPS - 1, true, IDLE_TIMEOUT).is_none());
+}

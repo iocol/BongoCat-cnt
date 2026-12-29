@@ -1,0 +1,28 @@
+[package]
+name = "bongocat-cnt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Isolated BongoCat-cnt extension crate: SQLite WAL input stats, 42-cell calendar data, HUD pill formatter, and Ed25519 Buddy relay"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+native-tls = "0.2"
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tungstenite = { version = "0.24", features = ["native-tls"] }
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
