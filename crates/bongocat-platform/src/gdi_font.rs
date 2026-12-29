@@ -51,6 +51,7 @@ struct CachedFont {
 struct GdiFontState {
     hdc: HDC,
     fonts: HashMap<u16, CachedFont>,
+    dwrite_line_metrics: HashMap<u16, GdiLineMetrics>,
     emoji_fonts: HashMap<u16, HFONT>,
     glyphs: HashMap<(char, u16), (GdiGlyphMetrics, Vec<u8>)>,
     has_glyph: HashMap<char, bool>,
@@ -70,9 +71,34 @@ impl GdiFontState {
         Some(Self {
             hdc,
             fonts: HashMap::new(),
+            dwrite_line_metrics: HashMap::new(),
             emoji_fonts: HashMap::new(),
             glyphs: HashMap::new(),
             has_glyph: HashMap::new(),
+        })
+    }
+
+    fn line_metrics(&mut self, size: f32) -> GdiLineMetrics {
+        let half_px = size_half_px(size);
+        if let Some(&cached) = self.dwrite_line_metrics.get(&half_px) {
+            return cached;
+        }
+        if let Some(metrics) = dwrite_line_metrics(half_px) {
+            if self.dwrite_line_metrics.len() > 64 {
+                self.dwrite_line_metrics.clear();
+            }
+            self.dwrite_line_metrics.insert(half_px, metrics);
+            return metrics;
+        }
+        let size_px = size.round().clamp(1.0, 256.0) as u16;
+        self.ensure_font(size_px).unwrap_or_else(|| {
+            let s = size.max(1.0);
+            GdiLineMetrics {
+                ascent: s * 0.8,
+                descent: -s * 0.2,
+                line_gap: 0.0,
+                new_line_size: s,
+            }
         })
     }
 
@@ -370,13 +396,14 @@ impl GdiFontState {
     }
 
     fn rasterize(&mut self, character: char, size: f32) -> (GdiGlyphMetrics, Vec<u8>) {
+        let half_px = size_half_px(size);
         let size_px = size.round().clamp(1.0, 256.0) as u16;
-        if let Some(entry) = self.glyphs.get(&(character, size_px)) {
+        if let Some(entry) = self.glyphs.get(&(character, half_px)) {
             return entry.clone();
         }
         if !self.has_glyph(character) {
             let empty = (GdiGlyphMetrics::default(), Vec::new());
-            self.glyphs.insert((character, size_px), empty.clone());
+            self.glyphs.insert((character, half_px), empty.clone());
             return empty;
         }
         if character as u32 > u32::from(u16::MAX) || is_emoji_codepoint(character) {
@@ -384,14 +411,21 @@ impl GdiFontState {
                 if self.glyphs.len() > 2048 {
                     self.glyphs.clear();
                 }
-                self.glyphs.insert((character, size_px), entry.clone());
+                self.glyphs.insert((character, half_px), entry.clone());
                 return entry;
             }
             if character as u32 > u32::from(u16::MAX) {
                 let empty = (GdiGlyphMetrics::default(), Vec::new());
-                self.glyphs.insert((character, size_px), empty.clone());
+                self.glyphs.insert((character, half_px), empty.clone());
                 return empty;
             }
+        }
+        if let Some(entry) = dwrite_rasterize_glyph(character, half_px) {
+            if self.glyphs.len() > 2048 {
+                self.glyphs.clear();
+            }
+            self.glyphs.insert((character, half_px), entry.clone());
+            return entry;
         }
         let _ = self.ensure_font(size_px);
         let identity = MAT2 {
@@ -435,7 +469,7 @@ impl GdiFontState {
                 advance_width: f32::from(m.gmCellIncX),
             };
             let entry = (metrics, Vec::new());
-            self.glyphs.insert((character, size_px), entry.clone());
+            self.glyphs.insert((character, half_px), entry.clone());
             return entry;
         }
 
@@ -454,7 +488,7 @@ impl GdiFontState {
         };
         if written == u32::MAX {
             let empty = (GdiGlyphMetrics::default(), Vec::new());
-            self.glyphs.insert((character, size_px), empty.clone());
+            self.glyphs.insert((character, half_px), empty.clone());
             return empty;
         }
 
@@ -483,7 +517,7 @@ impl GdiFontState {
         if self.glyphs.len() > 2048 {
             self.glyphs.clear();
         }
-        self.glyphs.insert((character, size_px), entry.clone());
+        self.glyphs.insert((character, half_px), entry.clone());
         entry
     }
 }
@@ -546,12 +580,10 @@ impl GdiFont {
     }
 
     pub fn line_metrics(&self, size: f32) -> GdiLineMetrics {
-        let size_px = size.round().clamp(1.0, 256.0) as u16;
         self.state
             .lock()
-            .ok()
-            .and_then(|mut state| state.ensure_font(size_px))
-            .unwrap_or_else(|| {
+            .map(|mut state| state.line_metrics(size))
+            .unwrap_or_else(|_| {
                 let s = size.max(1.0);
                 GdiLineMetrics {
                     ascent: s * 0.8,
@@ -583,6 +615,399 @@ impl GdiFont {
         }
         total
     }
+}
+
+fn size_half_px(size: f32) -> u16 {
+    (size * 2.0).round().clamp(2.0, 512.0) as u16
+}
+
+struct D2dTextResources {
+    wic: windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    d2d: windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    rendering_params: windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams,
+    scratch_bitmap: windows::Win32::Graphics::Imaging::IWICBitmap,
+    scratch_rt: windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    scratch_brush: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    scratch_bgra: Vec<u8>,
+    formats: HashMap<u16, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>,
+}
+
+const DWRITE_SCRATCH_DIM: u32 = 96;
+
+thread_local! {
+    static D2D_TEXT_RESOURCES: std::cell::RefCell<Option<D2dTextResources>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_d2d_text<R>(f: impl FnOnce(&mut D2dTextResources) -> Option<R>) -> Option<R> {
+    use windows::Win32::{
+        Graphics::{
+            Direct2D::{
+                Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+                D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                D2D1CreateFactory, ID2D1Factory,
+            },
+            DirectWrite::{
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWriteCreateFactory, IDWriteFactory,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Imaging::{
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+                WICBitmapCacheOnLoad,
+            },
+        },
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        },
+    };
+
+    D2D_TEXT_RESOURCES.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            // SAFETY: Standard Win32 COM + WIC + Direct2D + DirectWrite software rendering.
+            // Cached per-thread to avoid repeated factory/bitmap allocations.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                let d2d: ID2D1Factory =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+                let dwrite: IDWriteFactory =
+                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                let rendering_params = dwrite
+                    .CreateCustomRenderingParams(
+                        1.8,
+                        1.0,
+                        0.0,
+                        DWRITE_PIXEL_GEOMETRY_FLAT,
+                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                    )
+                    .ok()?;
+                let scratch_bitmap = wic
+                    .CreateBitmap(
+                        DWRITE_SCRATCH_DIM,
+                        DWRITE_SCRATCH_DIM,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapCacheOnLoad,
+                    )
+                    .ok()?;
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let scratch_rt = d2d
+                    .CreateWicBitmapRenderTarget(&scratch_bitmap, &props)
+                    .ok()?;
+                scratch_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                scratch_rt.SetTextRenderingParams(&rendering_params);
+                let scratch_brush = scratch_rt
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )
+                    .ok()?;
+                let scratch_bgra =
+                    vec![0u8; (DWRITE_SCRATCH_DIM * DWRITE_SCRATCH_DIM * 4) as usize];
+                *guard = Some(D2dTextResources {
+                    wic,
+                    d2d,
+                    dwrite,
+                    rendering_params,
+                    scratch_bitmap,
+                    scratch_rt,
+                    scratch_brush,
+                    scratch_bgra,
+                    formats: HashMap::new(),
+                });
+            }
+        }
+        f(guard.as_mut()?)
+    })
+}
+
+fn dwrite_get_or_create_format(
+    res: &mut D2dTextResources,
+    half_px: u16,
+) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat> {
+    use windows::{
+        Win32::Graphics::DirectWrite::{
+            DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+        },
+        core::w,
+    };
+
+    if let Some(format) = res.formats.get(&half_px) {
+        return Some(format.clone());
+    }
+    let em_size = f32::from(half_px) * 0.5;
+    // SAFETY: valid DirectWrite factory and static null-terminated UTF-16 literals.
+    let format = unsafe {
+        res.dwrite
+            .CreateTextFormat(
+                w!("Microsoft YaHei UI"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                em_size,
+                w!("zh-CN"),
+            )
+            .ok()?
+    };
+    if res.formats.len() > 64 {
+        res.formats.clear();
+    }
+    res.formats.insert(half_px, format.clone());
+    Some(format)
+}
+
+fn dwrite_line_metrics(half_px: u16) -> Option<GdiLineMetrics> {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS;
+
+    let em_size = f32::from(half_px) * 0.5;
+    with_d2d_text(|res| {
+        let format = dwrite_get_or_create_format(res, half_px)?;
+        let sample: Vec<u16> = "Ag中".encode_utf16().collect();
+        // SAFETY: `sample` and `format` are valid for the duration of this call.
+        unsafe {
+            let layout = res
+                .dwrite
+                .CreateTextLayout(&sample, &format, 1024.0, 1024.0)
+                .ok()?;
+            let mut lm = [DWRITE_LINE_METRICS::default(); 1];
+            let mut count = 0_u32;
+            layout.GetLineMetrics(Some(&mut lm), &mut count).ok()?;
+            if count == 0 {
+                return None;
+            }
+            let baseline = lm[0].baseline;
+            let height = lm[0].height.max(em_size);
+            Some(GdiLineMetrics {
+                ascent: baseline,
+                descent: -(height - baseline).max(0.0),
+                line_gap: 0.0,
+                new_line_size: height,
+            })
+        }
+    })
+}
+
+fn dwrite_rasterize_glyph(character: char, half_px: u16) -> Option<(GdiGlyphMetrics, Vec<u8>)> {
+    use windows::Win32::Graphics::{
+        Direct2D::{
+            Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
+            D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        },
+        DirectWrite::{
+            DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS,
+        },
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad},
+    };
+
+    let em_size = f32::from(half_px) * 0.5;
+    let mut utf16_buf = [0u16; 2];
+    let utf16 = character.encode_utf16(&mut utf16_buf);
+
+    with_d2d_text(|res| {
+        let format = dwrite_get_or_create_format(res, half_px)?;
+        let (advance_width, text_width, line_baseline) = unsafe {
+            let layout = res
+                .dwrite
+                .CreateTextLayout(utf16, &format, 1024.0, 1024.0)
+                .ok()?;
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut tm).ok()?;
+            let mut lm = [DWRITE_LINE_METRICS::default(); 1];
+            let mut count = 0_u32;
+            layout.GetLineMetrics(Some(&mut lm), &mut count).ok()?;
+            let baseline = if count > 0 {
+                lm[0].baseline
+            } else {
+                em_size * 0.8
+            };
+            (
+                tm.widthIncludingTrailingWhitespace.max(0.0),
+                tm.width,
+                baseline,
+            )
+        };
+
+        if character.is_whitespace() || text_width <= 0.0 {
+            return Some((
+                GdiGlyphMetrics {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width,
+                },
+                Vec::new(),
+            ));
+        }
+
+        let use_scratch = em_size <= 44.0;
+        let (canvas_dim, pad_x, pad_y) = if use_scratch {
+            (DWRITE_SCRATCH_DIM, 16.0_f32, 16.0_f32)
+        } else {
+            let dim = (em_size * 2.2).ceil().clamp(96.0, 320.0) as u32;
+            let pad = (em_size * 0.35).ceil();
+            (dim, pad, pad)
+        };
+        let stride = canvas_dim.checked_mul(4)?;
+        let baseline_px = (pad_y + line_baseline).round();
+        let draw_y = baseline_px - line_baseline;
+        let rect = D2D_RECT_F {
+            left: pad_x,
+            top: draw_y,
+            right: canvas_dim as f32,
+            bottom: canvas_dim as f32,
+        };
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        let mut temp_bgra: Vec<u8>;
+        let bgra: &[u8] = if use_scratch {
+            unsafe {
+                res.scratch_rt.BeginDraw();
+                res.scratch_rt.Clear(Some(&transparent));
+                res.scratch_rt.DrawText(
+                    utf16,
+                    &format,
+                    &rect,
+                    &res.scratch_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                res.scratch_rt.EndDraw(None, None).ok()?;
+                res.scratch_bitmap
+                    .CopyPixels(std::ptr::null(), stride, &mut res.scratch_bgra)
+                    .ok()?;
+            }
+            &res.scratch_bgra
+        } else {
+            temp_bgra = vec![0u8; stride.checked_mul(canvas_dim)? as usize];
+            unsafe {
+                let bitmap = res
+                    .wic
+                    .CreateBitmap(
+                        canvas_dim,
+                        canvas_dim,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapCacheOnLoad,
+                    )
+                    .ok()?;
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let rt = res.d2d.CreateWicBitmapRenderTarget(&bitmap, &props).ok()?;
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                rt.SetTextRenderingParams(&res.rendering_params);
+                let brush = rt
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )
+                    .ok()?;
+                rt.BeginDraw();
+                rt.Clear(Some(&transparent));
+                rt.DrawText(
+                    utf16,
+                    &format,
+                    &rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                rt.EndDraw(None, None).ok()?;
+                bitmap
+                    .CopyPixels(std::ptr::null(), stride, &mut temp_bgra)
+                    .ok()?;
+            }
+            &temp_bgra
+        };
+
+        let mut min_x = canvas_dim;
+        let mut min_y = canvas_dim;
+        let mut max_x = 0_u32;
+        let mut max_y = 0_u32;
+        let mut any_ink = false;
+        for y in 0..canvas_dim {
+            let row_base = (y * canvas_dim) as usize * 4;
+            for x in 0..canvas_dim {
+                if bgra[row_base + x as usize * 4 + 3] > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    any_ink = true;
+                }
+            }
+        }
+        if !any_ink {
+            return Some((
+                GdiGlyphMetrics {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width,
+                },
+                Vec::new(),
+            ));
+        }
+
+        let width = (max_x - min_x + 1) as usize;
+        let height = (max_y - min_y + 1) as usize;
+        let mut alpha = Vec::with_capacity(width * height);
+        for row in 0..height {
+            let sy = min_y as usize + row;
+            let row_base = sy * canvas_dim as usize * 4;
+            for col in 0..width {
+                let sx = min_x as usize + col;
+                alpha.push(bgra[row_base + sx * 4 + 3]);
+            }
+        }
+        let metrics = GdiGlyphMetrics {
+            xmin: min_x as i32 - pad_x as i32,
+            ymin: baseline_px as i32 - (max_y as i32 + 1),
+            width,
+            height,
+            advance_width,
+        };
+        Some((metrics, alpha))
+    })
 }
 
 /// Asks Windows to trim unused pages from this process's working set.
@@ -845,5 +1270,30 @@ mod color_emoji_tests {
         assert!(rasterize_color_emoji("🐱", -10.0).is_none());
         assert!(rasterize_color_emoji("🐱", f32::NAN).is_none());
         assert!(rasterize_color_emoji("🐱", f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn dwrite_rasterizes_smooth_latin_digits_and_cjk() {
+        let font = GdiFont::new_system_ui().expect("system UI font");
+        for size in [9.5_f32, 10.5_f32] {
+            let lm = font.line_metrics(size);
+            assert!(lm.ascent > 0.0 && lm.new_line_size >= size, "bad metrics at {size}: {lm:?}");
+
+            for ch in ['3', 'D', '冰', '花'] {
+                assert!(font.has_glyph(ch), "expected glyph for {ch:?}");
+                let (m, alpha) = font.rasterize(ch, size);
+                assert!(m.advance_width > 0.0, "zero advance for {ch:?} at {size}");
+                assert!(m.width > 0 && m.height > 0, "empty bbox for {ch:?} at {size}");
+                assert_eq!(alpha.len(), m.width * m.height);
+                assert!(
+                    alpha.iter().any(|&a| a > 0 && a < 255),
+                    "expected smooth anti-aliased alpha for {ch:?} at {size}"
+                );
+            }
+
+            let (space_m, space_alpha) = font.rasterize(' ', size);
+            assert!(space_m.advance_width > 0.0, "space should have positive advance");
+            assert!(space_alpha.is_empty(), "space should have empty bitmap");
+        }
     }
 }

@@ -1159,7 +1159,9 @@ impl MiniCanvas {
         color: [f32; 4],
     ) {
         let ascent = font.ascent(size);
-        let baseline = center_y + ascent * 0.36;
+        let baseline = (center_y + ascent * 0.36).round();
+        let is_light_ink = (color[0] * 0.299 + color[1] * 0.587 + color[2] * 0.114) > 0.45;
+        let mut glyphs = Vec::with_capacity(text.len());
         let mut pen = x;
         for ch in text.chars() {
             if !font.has_glyph(ch) {
@@ -1167,21 +1169,41 @@ impl MiniCanvas {
             }
             let (xmin, ymin, w, h, advance, bitmap) = font.rasterize_glyph(ch, size);
             if !bitmap.is_empty() && bitmap.len() >= w.saturating_mul(h) {
+                let gx = (pen + xmin as f32).round() as i64;
+                let gy = (baseline - ymin as f32 - h as f32).round() as i64;
+                glyphs.push((gx, gy, w, h, bitmap));
+            }
+            pen += advance;
+        }
+        if is_light_ink {
+            for &(gx, gy, w, h, ref bitmap) in &glyphs {
                 for row in 0..h {
                     for col in 0..w {
                         let cov = f32::from(bitmap[row * w + col]) / 255.0;
                         if cov <= 0.0 {
                             continue;
                         }
-                        let px = pen + xmin as f32 + col as f32;
-                        let py = baseline - ymin as f32 - h as f32 + row as f32;
-                        let mut painted = color;
-                        painted[3] *= cov;
-                        self.blend(px.round() as i64, py.round() as i64, painted);
+                        self.blend(
+                            gx + col as i64,
+                            gy + row as i64 + 1,
+                            [0.0, 0.0, 0.0, 0.34 * color[3] * cov],
+                        );
                     }
                 }
             }
-            pen += advance;
+        }
+        for &(gx, gy, w, h, ref bitmap) in &glyphs {
+            for row in 0..h {
+                for col in 0..w {
+                    let cov = f32::from(bitmap[row * w + col]) / 255.0;
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let mut painted = color;
+                    painted[3] *= cov;
+                    self.blend(gx + col as i64, gy + row as i64, painted);
+                }
+            }
         }
     }
 
