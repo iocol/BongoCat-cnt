@@ -21,3 +21,4 @@ target
 # Local Windows portable build outputs
 dist-windows-x64
 *.zip
+/BongoCat-cnt_*.exe
