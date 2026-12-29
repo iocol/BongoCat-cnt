@@ -234,6 +234,7 @@ pub(super) fn content(
     let relationship = view.cnt_buddy.relationship.clone();
     let any_online = peers.iter().any(|p| p.online);
 
+    let preview_svc = service.clone();
     let status_badge = div()
         .rounded_md()
         .border_1()
@@ -274,6 +275,36 @@ pub(super) fn content(
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(
+                    Button::new("cnt-buddy-preview-bubble")
+                        .label(if is_zh { "预览气泡" } else { "Preview Bubble" })
+                        .small()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let sink = preview_svc.sink();
+                            sink(bongocat_cnt::CntEvent::BuddyReaction(
+                                bongocat_cnt::BuddyReaction {
+                                    from_client_id: "preview".to_owned(),
+                                    from_nickname: if is_zh {
+                                        "预览好友".to_owned()
+                                    } else {
+                                        "Preview".to_owned()
+                                    },
+                                    emoji: "🐱".to_owned(),
+                                    received_at: now_unix_secs(),
+                                    combo: 3,
+                                    gap_ms: 220,
+                                    rhythm_ms: vec![0, 220, 220],
+                                },
+                            ));
+                            view.cnt_buddy.error = None;
+                            view.cnt_buddy.notice = Some(if is_zh {
+                                "已在桌宠头顶播放气泡预览（×1 → ×2 → ×3）".to_owned()
+                            } else {
+                                "Playing bubble preview on pet (×1 → ×2 → ×3)".to_owned()
+                            });
+                            cx.notify();
+                        })),
+                )
                 .child(
                     Button::new("cnt-buddy-copy-id")
                         .label(if is_zh { "复制设备 ID" } else { "Copy ID" })

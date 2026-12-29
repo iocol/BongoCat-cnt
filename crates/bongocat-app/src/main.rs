@@ -22,6 +22,7 @@
 #[cfg(test)]
 mod binary_tests;
 mod cnt_bridge;
+mod cnt_hud;
 mod dev_plugins;
 mod gamepad_observer;
 #[cfg(target_os = "macos")]
@@ -1032,12 +1033,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bongocat_platform::trim_process_working_set();
                     }
                     was_idle = is_idle;
-                    let has_combo_beats = cnt_pump_bridge
+                    let animating_bubble = cnt_pump_bridge
                         .lock()
                         .ok()
-                        .is_some_and(|bridge| bridge.has_pending_reaction_beats());
-                    let delay = if has_combo_beats {
-                        Duration::from_millis(25)
+                        .is_some_and(|bridge| bridge.is_animating_reaction());
+                    let delay = if animating_bubble {
+                        Duration::from_millis(33)
                     } else if is_idle {
                         Duration::from_millis(1000)
                     } else {

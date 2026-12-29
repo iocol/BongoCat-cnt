@@ -15,18 +15,22 @@ use std::time::{Duration, Instant};
 
 use bongocat_cnt::{
     BuddyReaction, BuddyStatus, CntEvent, CntService, PeerInfo, StatsSummary,
-    hud::{ReactionBeat, format_detail_lines, format_pill_text, schedule_reaction_beats},
+    hud::{ReactionBeat, schedule_reaction_beats},
 };
 use bongocat_plugin_hud::{
-    HudCompositor, HudConsumer, HudInteraction, HudLayer, HudProducer, HudViewport,
-    HudViewportReader, HudViewportReporter, PluginHudFrame, latest_hud_channel,
+    HudConsumer, HudFont, HudInteraction, HudLayer, HudProducer, HudViewport,
+    HudViewportReader, HudViewportReporter, latest_hud_channel,
     latest_viewport_channel, load_platform_font,
 };
-use bongocat_plugin_sdk::{ActionIcon, Anchor, PluginView, UiNode};
 use bongocat_runtime::RuntimeClient;
+
+use crate::cnt_hud::{CntHudBubble, CntHudScene, render_cnt_hud};
 
 pub(crate) const CNT_PLUGIN_ID: &str = "com.bongocat.cnt";
 const REACTION_TOAST_DURATION: Duration = Duration::from_secs(8);
+const REACTION_POP_IN_DURATION: Duration = Duration::from_millis(300);
+const REACTION_BEAT_DURATION: Duration = Duration::from_millis(300);
+const REACTION_FADE_OUT_DURATION: Duration = Duration::from_millis(500);
 const REACTION_PULSE_DURATION: Duration = Duration::from_millis(180);
 const MAX_REACTION_QUEUE: usize = 32;
 
@@ -36,6 +40,8 @@ struct ActiveReaction {
     from_nickname: String,
     emoji: String,
     combo: u16,
+    started_at: Instant,
+    last_beat_at: Instant,
     beat_pulse_until: Instant,
     expires_at: Instant,
 }
@@ -107,10 +113,11 @@ pub(crate) struct CntBridge {
     proxy_viewport_reader: HudViewportReader,
     proxy_interaction_receiver: Receiver<HudInteraction>,
     upstream: Option<UpstreamPluginOverlay>,
-    compositor: Option<HudCompositor>,
+    hud_font: Option<HudFont>,
     last_viewport: HudViewport,
     last_upstream_layer: Option<HudLayer>,
     last_reaction_expired: bool,
+    was_animating_reaction: bool,
 }
 
 impl CntBridge {
@@ -177,7 +184,7 @@ impl CntBridge {
         let (viewport_reporter, proxy_viewport_reader) = latest_viewport_channel();
         let (interaction_sender, proxy_interaction_receiver) = mpsc::sync_channel(16);
 
-        let compositor = load_platform_font().ok().map(HudCompositor::new);
+        let hud_font = load_platform_font().ok();
 
         let bridge = Self {
             service,
@@ -186,10 +193,11 @@ impl CntBridge {
             proxy_viewport_reader,
             proxy_interaction_receiver,
             upstream,
-            compositor,
+            hud_font,
             last_viewport: HudViewport::unusable(),
             last_upstream_layer: None,
             last_reaction_expired: true,
+            was_animating_reaction: false,
         };
         let handles = CntOverlayHandles {
             hud_consumer,
@@ -203,15 +211,23 @@ impl CntBridge {
         Arc::clone(&self.service)
     }
 
-    /// Returns true while a combo beat is waiting to play or pulsing on screen.
-    pub(crate) fn has_pending_reaction_beats(&self) -> bool {
+    /// Returns true while a bubble is popping in, bouncing on a combo beat,
+    /// fading out, or waiting for queued rhythm beats.
+    pub(crate) fn is_animating_reaction(&self) -> bool {
         let now = Instant::now();
         self.live.lock().ok().is_some_and(|state| {
-            !state.reaction_queue.is_empty()
-                || state
-                    .active_reaction
-                    .as_ref()
-                    .is_some_and(|r| r.beat_pulse_until > now)
+            if !state.reaction_queue.is_empty() {
+                return true;
+            }
+            let Some(active) = state.active_reaction.as_ref() else {
+                return false;
+            };
+            if active.expires_at <= now {
+                return false;
+            }
+            now.saturating_duration_since(active.started_at) < REACTION_POP_IN_DURATION
+                || now.saturating_duration_since(active.last_beat_at) < REACTION_BEAT_DURATION
+                || active.expires_at.saturating_duration_since(now) < REACTION_FADE_OUT_DURATION
         })
     }
 
@@ -332,11 +348,19 @@ impl CntBridge {
                             match self.service.buddy.send_reaction(target_id, "👍".to_owned()) {
                                 Ok(combo) => {
                                     let now = Instant::now();
+                                    let started_at = state
+                                        .active_reaction
+                                        .as_ref()
+                                        .filter(|r| r.from_client_id == "self" && r.emoji == "👍")
+                                        .map(|r| r.started_at)
+                                        .unwrap_or(now);
                                     state.active_reaction = Some(ActiveReaction {
                                         from_client_id: "self".to_owned(),
                                         from_nickname: format!("已发给 {peer_name}"),
                                         emoji: "👍".to_owned(),
                                         combo,
+                                        started_at,
+                                        last_beat_at: now,
                                         beat_pulse_until: now + REACTION_PULSE_DURATION,
                                         expires_at: now + Duration::from_secs(3),
                                     });
@@ -380,11 +404,29 @@ impl CntBridge {
                 .is_some_and(|beat| beat.play_at <= now)
                 && let Some(beat) = state.reaction_queue.pop_front()
             {
+                let same_bubble = state
+                    .active_reaction
+                    .as_ref()
+                    .filter(|r| r.expires_at > now)
+                    .is_some_and(|r| {
+                        r.from_client_id == beat.from_client_id && r.emoji == beat.emoji
+                    });
+                let started_at = if same_bubble {
+                    state
+                        .active_reaction
+                        .as_ref()
+                        .map(|r| r.started_at)
+                        .unwrap_or(now)
+                } else {
+                    now
+                };
                 state.active_reaction = Some(ActiveReaction {
                     from_client_id: beat.from_client_id,
                     from_nickname: beat.from_nickname,
                     emoji: beat.emoji,
                     combo: beat.combo,
+                    started_at,
+                    last_beat_at: now,
                     beat_pulse_until: now + REACTION_PULSE_DURATION,
                     expires_at: now + REACTION_TOAST_DURATION,
                 });
@@ -395,6 +437,13 @@ impl CntBridge {
                 .as_ref()
                 .filter(|r| r.expires_at > now)
                 .cloned();
+            let animating_now = active_reaction.as_ref().is_some_and(|r| {
+                now.saturating_duration_since(r.started_at) < REACTION_POP_IN_DURATION
+                    || now.saturating_duration_since(r.last_beat_at) < REACTION_BEAT_DURATION
+                    || r.expires_at.saturating_duration_since(now) < REACTION_FADE_OUT_DURATION
+            });
+            let settle_frame = self.was_animating_reaction && !animating_now;
+            self.was_animating_reaction = animating_now;
             let pulse_active = active_reaction
                 .as_ref()
                 .is_some_and(|r| r.beat_pulse_until > now);
@@ -412,7 +461,9 @@ impl CntBridge {
             let need_compose = state.dirty
                 || viewport_changed
                 || upstream_layer_changed
-                || expired_transition;
+                || expired_transition
+                || animating_now
+                || settle_frame;
             if !need_compose {
                 return;
             }
@@ -422,7 +473,6 @@ impl CntBridge {
                     state.summary.clone(),
                     state.peers.clone(),
                     active_reaction,
-                    pulse_active,
                     state.details_open,
                     state.details_page,
                     state.is_gamepad_mode,
@@ -436,87 +486,36 @@ impl CntBridge {
             return;
         }
 
-        let (summary, peers, active_reaction, pulse_active, details_open, details_page, is_gamepad) =
-            snapshot;
+        let (summary, peers, active_reaction, details_open, details_page, is_gamepad) = snapshot;
         let Some(summary) = summary else {
             return;
         };
         let show_pill = summary.display.visible;
-        let cnt_layer = if let Some(compositor) = &self.compositor
+        let cnt_layer = if let Some(font) = &self.hud_font
             && (show_pill || active_reaction.is_some())
         {
-            let font = compositor.font();
-            let mut nodes = Vec::new();
-            if show_pill {
-                let online_count = peers.iter().filter(|p| p.online).count();
-                let mut pill_raw = format_pill_text(&summary, is_gamepad);
-                if online_count > 0 {
-                    pill_raw.push_str(&format!(" · {online_count}在线"));
-                }
-                let pill_text = sanitize_for_font(&pill_raw, font);
-                let pill_icon = if online_count > 0 {
-                    ActionIcon::Play
-                } else {
-                    ActionIcon::Restart
-                };
-                nodes.push(UiNode::button("pill_toggle", pill_text, pill_icon));
-                if details_open {
-                    for line in format_detail_lines(&summary, &peers, details_page, is_gamepad) {
-                        nodes.push(UiNode::Text {
-                            text: sanitize_for_font(&line, font),
-                        });
-                    }
-                    if details_page % 2 == 1 {
-                        let mut online_peers: Vec<&PeerInfo> =
-                            peers.iter().filter(|peer| peer.online).collect();
-                        online_peers.sort_by(|left, right| {
-                            let right_total = right.today.key_presses + right.today.mouse_clicks;
-                            let left_total = left.today.key_presses + left.today.mouse_clicks;
-                            right_total.cmp(&left_total)
-                        });
-                        for peer in online_peers.into_iter().take(3) {
-                            nodes.push(UiNode::button(
-                                format!("react:{}", peer.client_id),
-                                sanitize_reaction_text(&format!("👍 {}", peer.nickname), font),
-                                ActionIcon::Play,
-                            ));
-                        }
-                    }
-                    let page_label = if details_page % 2 == 0 {
-                        "好友榜"
-                    } else {
-                        "今日统计"
-                    };
-                    nodes.push(UiNode::button("page_next", page_label, ActionIcon::Restart));
-                    nodes.push(UiNode::button("details_close", "收起", ActionIcon::Pause));
-                }
-            }
-            if let Some(reaction) = active_reaction {
-                let raw_label = if reaction.combo >= 2 {
-                    if pulse_active {
-                        format!(
-                            "★ {} ×{}  {}",
-                            reaction.emoji, reaction.combo, reaction.from_nickname
-                        )
-                    } else {
-                        format!(
-                            "{} ×{}  {}",
-                            reaction.emoji, reaction.combo, reaction.from_nickname
-                        )
-                    }
-                } else {
-                    format!("{} {}", reaction.emoji, reaction.from_nickname)
-                };
-                let label = sanitize_reaction_text(&raw_label, font);
-                nodes.push(UiNode::Text { text: label });
-            }
-            let view = PluginView {
-                anchor: parse_anchor(&summary.display.position),
-                nodes,
+            let bubble = active_reaction.as_ref().map(|reaction| CntHudBubble {
+                nickname: &reaction.from_nickname,
+                emoji: &reaction.emoji,
+                combo: reaction.combo,
+                age_secs: now.saturating_duration_since(reaction.started_at).as_secs_f32(),
+                beat_age_secs: now
+                    .saturating_duration_since(reaction.last_beat_at)
+                    .as_secs_f32(),
+                ttl_remaining_secs: reaction
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_secs_f32(),
+            });
+            let scene = CntHudScene {
+                summary: &summary,
+                peers: &peers,
+                is_gamepad,
+                details_open,
+                details_page,
+                bubble,
             };
-            compositor
-                .compose(viewport, &[PluginHudFrame::new(CNT_PLUGIN_ID, view)])
-                .ok()
+            render_cnt_hud(font, viewport, CNT_PLUGIN_ID, &scene)
                 .filter(|layer| !layer.is_empty())
         } else {
             None
@@ -567,67 +566,6 @@ fn enqueue_reaction(state: &mut CntLiveState, reaction: &BuddyReaction, now: Ins
         }
         state.reaction_queue.push_back(beat);
     }
-}
-
-fn parse_anchor(position: &str) -> Anchor {
-    match position {
-        "top-left" => Anchor::TopLeft,
-        "bottom-left" => Anchor::BottomLeft,
-        "bottom-right" => Anchor::BottomRight,
-        _ => Anchor::TopRight,
-    }
-}
-
-/// Replaces emoji that `msyh.ttc` / fallback system fonts lack with crisp CJK/ASCII
-/// labels so the pet-window capsule never renders tofu boxes.
-fn sanitize_for_font(text: &str, font: &bongocat_plugin_hud::HudFont) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if font.has_glyph(ch) {
-            out.push(ch);
-            continue;
-        }
-        let replacement = match ch {
-            '⌨' => "键",
-            '🖱' => "鼠",
-            '🎮' => "柄",
-            '🕹' => "杆",
-            '⏱' => "时",
-            '🥇' => "1.",
-            '🥈' => "2.",
-            '🥉' => "3.",
-            '\u{fe0f}' => "",
-            _ => continue,
-        };
-        out.push_str(replacement);
-    }
-    out
-}
-
-/// Preserves real emoji glyphs rasterized by Windows GDI (`Segoe UI Emoji`),
-/// falling back to crisp Chinese labels only if the system font lacks a glyph.
-fn sanitize_reaction_text(text: &str, font: &bongocat_plugin_hud::HudFont) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '\u{fe0f}' {
-            continue;
-        }
-        if font.has_glyph(ch) {
-            out.push(ch);
-            continue;
-        }
-        let replacement = match ch {
-            '👍' => "[赞]",
-            '❤' => "[心]",
-            '😂' => "[笑]",
-            '🔥' => "[火]",
-            '🎉' => "[庆]",
-            '🐱' => "[猫]",
-            _ => continue,
-        };
-        out.push_str(replacement);
-    }
-    out
 }
 
 /// Composites two non-empty premultiplied RGBA8 `HudLayer`s onto one shared quad.

@@ -196,6 +196,17 @@ impl HudFont {
     pub fn line_height(&self, size: f32) -> f32 {
         self.line_metrics(size).new_line_size
     }
+
+    /// The font ascent of `size`, in logical pixels.
+    pub fn ascent(&self, size: f32) -> f32 {
+        self.line_metrics(size).ascent
+    }
+
+    /// Rasterizes one glyph into coverage bytes `(xmin, ymin, width, height, advance, alpha)`.
+    pub fn rasterize_glyph(&self, character: char, size: f32) -> (i32, i32, usize, usize, f32, Vec<u8>) {
+        let (m, bitmap) = self.rasterize(character, size);
+        (m.xmin, m.ymin, m.width, m.height, m.advance_width, bitmap)
+    }
 }
 
 /// The default text color when a plugin does not choose one.
