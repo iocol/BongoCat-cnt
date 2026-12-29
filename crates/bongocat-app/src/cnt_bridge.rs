@@ -413,6 +413,15 @@ impl CntBridge {
         for _ in 0..gamepad_delta {
             self.service.record_gamepad_press();
         }
+        // Push the updated pill counters right away instead of waiting up to
+        // 1000ms for `spawn_stats_worker`'s periodic flush event.
+        if (key_delta > 0 || mouse_delta > 0 || gamepad_delta > 0)
+            && let Ok(summary) = self.service.stats.summary()
+            && let Ok(mut state) = self.live.lock()
+        {
+            state.summary = Some(summary);
+            state.dirty = true;
+        }
 
         if gamepad_connected {
             let model_input = runtime.snapshot().model_input;

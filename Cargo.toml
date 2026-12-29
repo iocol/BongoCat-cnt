@@ -144,3 +144,12 @@ inherits = "release"
 strip = "none"
 debug = "full"
 lto = false
+
+[profile.fast-test]
+inherits = "release"
+lto = false
+opt-level = 1
+codegen-units = 16
+incremental = true
+strip = "none"
+debug = 0

@@ -14,7 +14,7 @@ pub fn frame_interval_for_maximum_fps(maximum_fps: u16) -> Option<Duration> {
 }
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-pub const IDLE_OVERLAY_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+pub const IDLE_OVERLAY_FRAME_INTERVAL: Duration = Duration::from_millis(200);
 
 pub fn frame_interval_for_runtime(maximum_fps: u16, overlay_visible: bool) -> Option<Duration> {
     let visible_interval = frame_interval_for_maximum_fps(maximum_fps)?;
@@ -26,7 +26,8 @@ pub fn frame_interval_for_runtime(maximum_fps: u16, overlay_visible: bool) -> Op
 }
 
 /// Low-power idle pacing helper (BongoCat-cnt fork):
-/// drops frame rate to 1 Hz after `IDLE_TIMEOUT` without user input on laptops such as i5-7200U.
+/// drops frame rate to 5 Hz (200 ms) after `IDLE_TIMEOUT` without user input
+/// on laptops such as i5-7200U while keeping wake-up snappy.
 pub fn frame_interval_for_idle_state(
     maximum_fps: u16,
     overlay_visible: bool,

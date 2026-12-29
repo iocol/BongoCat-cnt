@@ -1041,9 +1041,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let delay = if fast_pump {
                         Duration::from_millis(33)
                     } else if is_idle {
-                        Duration::from_millis(1000)
+                        Duration::from_millis(250)
                     } else {
-                        Duration::from_millis(100)
+                        Duration::from_millis(33)
                     };
                     Timer::after(delay).await;
                     if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {

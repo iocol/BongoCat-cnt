@@ -801,11 +801,17 @@ fn render_fountain_and_horn(
     let anchor_bottom = (logical_h * 0.42).clamp(36.0, 58.0);
     let rise = (logical_h - anchor_bottom - glyph_h - 8.0).max(40.0);
     let horn_size = (base_font * 0.78).round().max(14.0);
+    let max_sway = 12.0_f32;
+    let edge_pad = 4.0_f32;
+    let base_cx = (base_font * 0.62 + max_sway + edge_pad).min((logical_w * 0.42).max(28.0));
 
-    let area_w_log = (base_font + 44.0).min(logical_w).max(48.0);
+    let area_w_log = (base_cx + max_sway + base_font * 0.65 + edge_pad)
+        .min(logical_w)
+        .max(64.0);
     let bmp_w = (area_w_log * scale).ceil().max(1.0) as u32;
     let bmp_h = viewport.height;
     let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+    let pad_px = 2.0 * scale;
 
     if let Some(h) = horn {
         let a_in = (h.age_secs / 0.20).clamp(0.0, 1.0);
@@ -814,11 +820,13 @@ fn render_fountain_and_horn(
         if alpha > 0.01 {
             let pop_scale = 0.4 + 0.6 * a_in;
             let draw_px = (horn_size * pop_scale * scale).max(8.0);
-            let horn_cx = (4.0 + horn_size * 0.5) * scale;
+            let horn_cx = base_cx.max(horn_size * 0.60 + edge_pad) * scale;
             let horn_cy = (logical_h - anchor_bottom + 6.0) * scale;
             if let Some((ew, eh, ergba)) = color_emoji_bitmap("📢", draw_px) {
+                let max_ox = (bmp_w as f32 - ew as f32 - pad_px).max(pad_px);
+                let ox = (horn_cx - ew as f32 * 0.5).clamp(pad_px, max_ox);
                 canvas.blit_premul_alpha(
-                    (horn_cx - ew as f32 * 0.5).round() as i64,
+                    ox.round() as i64,
                     (horn_cy - eh as f32 * 0.5).round() as i64,
                     ew,
                     eh,
@@ -827,10 +835,12 @@ fn render_fountain_and_horn(
                 );
             } else {
                 let lw = font.measure_text("!", draw_px);
+                let max_ox = (bmp_w as f32 - lw - pad_px).max(pad_px);
+                let ox = (horn_cx - lw * 0.5).clamp(pad_px, max_ox);
                 canvas.draw_text_centered(
                     font,
                     "!",
-                    horn_cx - lw * 0.5,
+                    ox,
                     horn_cy,
                     draw_px,
                     [1.0, 0.78, 0.26, alpha],
@@ -849,12 +859,14 @@ fn render_fountain_and_horn(
             continue;
         }
         let draw_px = (base_font * em_scale * scale).max(8.0);
-        let cx = (18.0 + x_sway * item.drift) * scale;
+        let cx = (base_cx + x_sway * item.drift) * scale;
         let cy = (logical_h - anchor_bottom - rise * y_frac) * scale;
 
         if let Some((ew, eh, ergba)) = color_emoji_bitmap(item.emoji, draw_px) {
+            let max_ox = (bmp_w as f32 - ew as f32 - pad_px).max(pad_px);
+            let ox = (cx - ew as f32 * 0.5).clamp(pad_px, max_ox);
             canvas.blit_premul_alpha(
-                (cx - ew as f32 * 0.5).round() as i64,
+                ox.round() as i64,
                 (cy - eh as f32 * 0.5).round() as i64,
                 ew,
                 eh,
@@ -865,10 +877,12 @@ fn render_fountain_and_horn(
             let label = sanitize_bubble_emoji(item.emoji, font);
             let rgb = emoji_tint(item.emoji);
             let lw = font.measure_text(&label, draw_px);
+            let max_ox = (bmp_w as f32 - lw - pad_px).max(pad_px);
+            let ox = (cx - lw * 0.5).clamp(pad_px, max_ox);
             canvas.draw_text_centered(
                 font,
                 &label,
-                cx - lw * 0.5,
+                ox,
                 cy,
                 draw_px,
                 [rgb[0], rgb[1], rgb[2], opacity],
