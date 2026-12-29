@@ -38,7 +38,13 @@ const HORN_DURATION: Duration = Duration::from_millis(2400);
 const FLOATING_EMOJI_DURATION: Duration = Duration::from_millis(2800);
 const MAX_FLOATING_EMOJIS: usize = 24;
 const MAX_REACTION_QUEUE: usize = 32;
-const TRAY_PAGE_SIZE: usize = 7;
+
+/// Spec for the native below-cat floating emoji tray window (`1.1.5` layout).
+#[derive(Clone, Debug)]
+pub(crate) struct ReactionTraySpec {
+    pub(crate) emojis: Vec<String>,
+    pub(crate) scale: f32,
+}
 
 #[derive(Clone, Debug)]
 struct FloatingEmoji {
@@ -75,7 +81,6 @@ struct CntLiveState {
     details_open: bool,
     details_page: u8,
     emoji_bar_peer: Option<String>,
-    tray_page: usize,
     is_gamepad_mode: bool,
     dirty: bool,
     last_keyboard_activity: u64,
@@ -102,7 +107,6 @@ impl Default for CntLiveState {
             details_open: false,
             details_page: 0,
             emoji_bar_peer: None,
-            tray_page: 0,
             is_gamepad_mode: false,
             dirty: true,
             last_keyboard_activity: 0,
@@ -257,6 +261,90 @@ impl CntBridge {
         })
     }
 
+    pub(crate) fn is_reaction_tray_open(&self) -> bool {
+        self.desired_reaction_tray().is_some()
+    }
+
+    pub(crate) fn desired_reaction_tray(&self) -> Option<ReactionTraySpec> {
+        if !self.last_viewport.is_usable() {
+            return None;
+        }
+        let emojis = self.service.emojis.list();
+        if emojis.is_empty() {
+            return None;
+        }
+        let state = self.live.lock().ok()?;
+        let visible = state.summary.as_ref().is_some_and(|s| s.display.visible);
+        if !visible || !state.details_open || state.details_page % 2 != 1 {
+            return None;
+        }
+        let selected = state.emoji_bar_peer.as_deref()?;
+        if !state.peers.iter().any(|p| p.online && p.client_id == selected) {
+            return None;
+        }
+        Some(ReactionTraySpec {
+            emojis,
+            scale: self.last_viewport.scale,
+        })
+    }
+
+    pub(crate) fn send_tray_emoji(&mut self, index: usize) {
+        let emojis = self.service.emojis.list();
+        let Some(emoji) = emojis.get(index).cloned() else {
+            return;
+        };
+        let Ok(mut state) = self.live.lock() else {
+            return;
+        };
+        let Some(target_id) = state
+            .emoji_bar_peer
+            .clone()
+            .or_else(|| state.peers.iter().find(|p| p.online).map(|p| p.client_id.clone()))
+        else {
+            return;
+        };
+        let peer_name = state
+            .peers
+            .iter()
+            .find(|p| p.client_id == target_id)
+            .map(|p| p.nickname.clone())
+            .unwrap_or_else(|| "好友".to_owned());
+        match self.service.buddy.send_reaction(target_id, emoji.clone()) {
+            Ok(combo) => {
+                let now = Instant::now();
+                let started_at = state
+                    .active_reaction
+                    .as_ref()
+                    .filter(|r| r.from_client_id == "self" && r.emoji == emoji)
+                    .map(|r| r.started_at)
+                    .unwrap_or(now);
+                state.active_reaction = Some(ActiveReaction {
+                    from_client_id: "self".to_owned(),
+                    from_nickname: format!("已发给 {peer_name}"),
+                    emoji,
+                    combo,
+                    started_at,
+                    last_beat_at: now,
+                    beat_pulse_until: now + REACTION_PULSE_DURATION,
+                    expires_at: now + Duration::from_secs(3),
+                });
+                state.dirty = true;
+            }
+            Err(error) => {
+                state.last_error = Some(error);
+                state.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn close_reaction_tray(&mut self) {
+        if let Ok(mut state) = self.live.lock()
+            && state.emoji_bar_peer.take().is_some()
+        {
+            state.dirty = true;
+        }
+    }
+
     /// Reads monotonic input counters and gamepad sticks without modifying
     /// `bongocat-runtime`'s input protocol.
     pub(crate) fn observe_runtime(&self, runtime: &RuntimeClient) {
@@ -388,16 +476,6 @@ impl CntBridge {
                                 }
                                 state.dirty = true;
                             }
-                        }
-                        "tray_prev" => {
-                            state.tray_page = state.tray_page.saturating_sub(1);
-                            state.dirty = true;
-                        }
-                        "tray_next" => {
-                            let len = self.service.emojis.list().len();
-                            let max_page = len.div_ceil(TRAY_PAGE_SIZE).saturating_sub(1);
-                            state.tray_page = (state.tray_page + 1).min(max_page);
-                            state.dirty = true;
                         }
                         id if id.starts_with("react_emoji:") => {
                             let idx: Option<usize> = id
@@ -631,7 +709,6 @@ impl CntBridge {
                     state.details_open,
                     state.details_page,
                     state.emoji_bar_peer.clone(),
-                    state.tray_page,
                     state.is_gamepad_mode,
                 ),
                 expired_transition,
@@ -652,7 +729,6 @@ impl CntBridge {
             details_open,
             details_page,
             emoji_bar_peer,
-            tray_page,
             is_gamepad,
         ) = snapshot;
         let Some(summary) = summary else {
@@ -660,7 +736,6 @@ impl CntBridge {
         };
         let show_pill = summary.display.visible;
         let has_fx = active_reaction.is_some() || active_horn.is_some() || !floating_emojis.is_empty();
-        let tray_emojis = self.service.emojis.list();
         let cnt_layer = if let Some(font) = &self.hud_font
             && (show_pill || has_fx)
         {
@@ -696,8 +771,6 @@ impl CntBridge {
                 details_open,
                 details_page,
                 emoji_bar_peer: emoji_bar_peer.as_deref(),
-                tray_emojis: &tray_emojis,
-                tray_page,
                 bubble,
                 horn: horn_view,
                 floating_emojis: &float_views,

@@ -1026,6 +1026,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cnt_idle_runtime = cnt_pump_runtime.clone();
             cx.spawn(async move |cx| {
                 let mut was_idle = false;
+                #[cfg(target_os = "windows")]
+                let mut reaction_tray: Option<bongocat_platform::ReactionTrayWindow> = None;
                 loop {
                     let is_idle = cnt_idle_runtime.frame_scheduling().idle;
                     if is_idle && !was_idle {
@@ -1033,11 +1035,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bongocat_platform::trim_process_working_set();
                     }
                     was_idle = is_idle;
-                    let animating_bubble = cnt_pump_bridge
-                        .lock()
-                        .ok()
-                        .is_some_and(|bridge| bridge.is_animating_reaction());
-                    let delay = if animating_bubble {
+                    let fast_pump = cnt_pump_bridge.lock().ok().is_some_and(|bridge| {
+                        bridge.is_animating_reaction() || bridge.is_reaction_tray_open()
+                    });
+                    let delay = if fast_pump {
                         Duration::from_millis(33)
                     } else if is_idle {
                         Duration::from_millis(1000)
@@ -1048,10 +1049,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
                         break;
                     }
-                    if let Ok(mut bridge) = cnt_pump_bridge.lock() {
+                    #[cfg(target_os = "windows")]
+                    let tray_events = reaction_tray
+                        .as_mut()
+                        .map(bongocat_platform::ReactionTrayWindow::poll_events)
+                        .unwrap_or_default();
+                    let desired_tray = if let Ok(mut bridge) = cnt_pump_bridge.lock() {
+                        #[cfg(target_os = "windows")]
+                        for event in tray_events {
+                            match event {
+                                bongocat_platform::ReactionTrayEvent::Click { index } => {
+                                    bridge.send_tray_emoji(index);
+                                }
+                                bongocat_platform::ReactionTrayEvent::CloseRequested => {
+                                    bridge.close_reaction_tray();
+                                }
+                            }
+                        }
                         bridge.observe_runtime(&cnt_pump_runtime);
                         bridge.tick_hud();
+                        bridge.desired_reaction_tray()
+                    } else {
+                        None
+                    };
+                    #[cfg(target_os = "windows")]
+                    {
+                        if let Some(spec) = desired_tray {
+                            let overlay_geo = cx.update(|cx| {
+                                cx.try_global::<ProductCoordinator>().and_then(|coord| {
+                                    let guard = coord.overlay.borrow();
+                                    let overlay = guard.as_ref()?;
+                                    if !overlay.is_visible() {
+                                        return None;
+                                    }
+                                    overlay.window_bounds().ok()
+                                })
+                            });
+                            if let Some(bounds) = overlay_geo {
+                                if reaction_tray.is_none() {
+                                    reaction_tray =
+                                        bongocat_platform::ReactionTrayWindow::new().ok();
+                                }
+                                if let Some(tray) = reaction_tray.as_mut() {
+                                    let tray_h = (39.0 * spec.scale).round().max(26.0) as u32;
+                                    let tray_x = bounds.x;
+                                    let tray_y = bounds.y.saturating_add(bounds.height as i32);
+                                    tray.show_at(
+                                        tray_x,
+                                        tray_y,
+                                        bounds.width,
+                                        tray_h,
+                                        spec.scale,
+                                        &spec.emojis,
+                                    );
+                                }
+                            } else if let Some(tray) = reaction_tray.as_mut() {
+                                tray.hide();
+                            }
+                        } else if let Some(tray) = reaction_tray.as_mut() {
+                            tray.hide();
+                        }
                     }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = desired_tray;
                 }
             })
             .detach();

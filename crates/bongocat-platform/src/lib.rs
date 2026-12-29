@@ -89,6 +89,10 @@ pub use gdi_font::{
     GdiFont, GdiGlyphMetrics, GdiLineMetrics, rasterize_color_emoji, trim_process_working_set,
 };
 #[cfg(target_os = "windows")]
+mod reaction_tray;
+#[cfg(target_os = "windows")]
+pub use reaction_tray::{ReactionTrayEvent, ReactionTrayWindow};
+#[cfg(target_os = "windows")]
 mod gilrs_gamepad;
 #[cfg(target_os = "windows")]
 mod windows;

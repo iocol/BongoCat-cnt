@@ -60,14 +60,10 @@ pub(crate) struct CntHudScene<'a> {
     pub(crate) details_open: bool,
     pub(crate) details_page: u8,
     pub(crate) emoji_bar_peer: Option<&'a str>,
-    pub(crate) tray_emojis: &'a [String],
-    pub(crate) tray_page: usize,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
     pub(crate) horn: Option<HornView>,
     pub(crate) floating_emojis: &'a [FloatingEmojiView<'a>],
 }
-
-const TRAY_PAGE_SIZE: usize = 7;
 
 struct RenderedPart {
     origin_x: f32, // device px
@@ -96,6 +92,26 @@ pub(crate) fn render_cnt_hud(
     let online_count = scene.peers.iter().filter(|p| p.online).count();
 
     if show_pill {
+        // Match `1.1.5` layout: pill ALWAYS sits above the buddy/details card!
+        // For bottom corners with details open, lift the pill so the card sits flush at bottom:4px.
+        let details_gap = 3.0_f32;
+        let details_h_estimate = if scene.details_open {
+            let is_buddies = scene.details_page % 2 == 1;
+            let online_n = scene.peers.iter().filter(|p| p.online).count().min(3);
+            if is_buddies && online_n > 0 {
+                online_n as f32 * 31.0 + (online_n.saturating_sub(1)) as f32 * 3.0
+            } else {
+                let rows_count = if is_buddies { 1 } else { 3 };
+                5.0 * 2.0 + rows_count as f32 * 14.5 + 4.0 + 17.0
+            }
+        } else {
+            0.0
+        };
+        let bottom_offset = if scene.details_open {
+            details_h_estimate + details_gap
+        } else {
+            0.0
+        };
         let (pill_part, pill_rect) = render_pill(
             font,
             viewport,
@@ -105,6 +121,7 @@ pub(crate) fn render_cnt_hud(
             online_count,
             logical_w,
             logical_h,
+            bottom_offset,
         );
         if scene.details_open
             && let Some(detail_part) = render_details(
@@ -190,6 +207,7 @@ fn render_pill(
     online_count: usize,
     logical_w: f32,
     logical_h: f32,
+    bottom_offset: f32,
 ) -> (RenderedPart, HudRect) {
     let scale = viewport.scale;
     let left_text = if is_gamepad {
@@ -225,7 +243,7 @@ fn render_pill(
     };
     let y = match pos {
         "top-left" | "top-right" => CORNER_MARGIN,
-        _ => (logical_h - pill_h - CORNER_MARGIN).max(2.0),
+        _ => (logical_h - pill_h - CORNER_MARGIN - bottom_offset).max(2.0),
     };
 
     let border_pad = if online_count > 0 { 2.0 } else { 1.0 };
@@ -326,44 +344,16 @@ fn render_details(
     online.truncate(3);
 
     if is_buddies && !online.is_empty() {
-        // Match friend's sleek 2-line medal buddy card + clickable 7-emoji bar directly below!
+        // Match friend's `1.1.5` layout: sleek 2-line medal buddy cards directly BELOW the pill.
+        // The emoji tray itself renders in its own native layered window directly below the cat!
         let card_row_h = 31.0;
         let row_gap = 3.0;
         let card_w = 132.0_f32.min((logical_w - 8.0).max(96.0));
-        let cards_h = online.len() as f32 * card_row_h + (online.len().saturating_sub(1)) as f32 * row_gap;
+        let cards_h =
+            online.len() as f32 * card_row_h + (online.len().saturating_sub(1)) as f32 * row_gap;
 
-        let show_emoji_bar = scene
-            .emoji_bar_peer
-            .is_some_and(|sel| online.iter().any(|p| p.client_id == sel))
-            && !scene.tray_emojis.is_empty();
-        let emoji_tile = 22.0_f32;
-        let emoji_gap = 3.0_f32;
-        let emoji_pad_x = 5.0_f32;
-        let emoji_pad_y = 4.0_f32;
-        let has_pages = scene.tray_emojis.len() > TRAY_PAGE_SIZE;
-        let page_count = scene.tray_emojis.len().div_ceil(TRAY_PAGE_SIZE).max(1);
-        let cur_page = scene.tray_page.min(page_count - 1);
-        let start_idx = cur_page * TRAY_PAGE_SIZE;
-        let end_idx = (start_idx + TRAY_PAGE_SIZE).min(scene.tray_emojis.len());
-        let visible_count = end_idx.saturating_sub(start_idx).max(1);
-        let nav_w = if has_pages { 12.0 } else { 0.0 };
-        let nav_gap = if has_pages { 3.0 } else { 0.0 };
-        let progress_h = if has_pages { 3.5 } else { 0.0 };
-
-        let bar_w = visible_count as f32 * emoji_tile
-            + visible_count.saturating_sub(1) as f32 * emoji_gap
-            + emoji_pad_x * 2.0
-            + (nav_w + nav_gap) * 2.0;
-        let bar_h = emoji_tile + emoji_pad_y * 2.0 + progress_h;
-        let bar_gap = 3.0_f32;
-
-        let total_w = if show_emoji_bar {
-            card_w.max(bar_w)
-        } else {
-            card_w
-        }
-        .min((logical_w - 8.0).max(96.0));
-        let total_h = cards_h + if show_emoji_bar { bar_gap + bar_h } else { 0.0 };
+        let total_w = card_w;
+        let total_h = cards_h;
 
         let pos = scene.summary.display.position.as_str();
         let x = match pos {
@@ -372,12 +362,7 @@ fn render_details(
                 .x
                 .min((logical_w - total_w - CORNER_MARGIN).max(CORNER_MARGIN)),
         };
-        let y = match pos {
-            "top-left" | "top-right" => {
-                (pill_rect.bottom() + 4.0).min((logical_h - total_h - 4.0).max(4.0))
-            }
-            _ => (pill_rect.y - total_h - 4.0).max(4.0),
-        };
+        let y = (pill_rect.bottom() + 3.0).min((logical_h - total_h - CORNER_MARGIN).max(4.0));
 
         let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
         let bmp_h = (total_h * scale).ceil().max(1.0) as u32;
@@ -393,20 +378,10 @@ fn render_details(
         let white_text = [1.0, 1.0, 1.0, 0.93];
         let muted_icon = [1.0, 1.0, 1.0, 0.82];
 
-        let card_x = match pos {
-            "top-right" | "bottom-right" => total_w - card_w,
-            _ => 0.0,
-        };
-
         for (idx, peer) in online.iter().enumerate() {
             let cy_top = idx as f32 * (card_row_h + row_gap);
             let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
-            let r = HudRect::new(
-                card_x * scale,
-                cy_top * scale,
-                card_w * scale,
-                card_row_h * scale,
-            );
+            let r = HudRect::new(0.0, cy_top * scale, card_w * scale, card_row_h * scale);
             canvas.fill_rounded_rect(r, 8.0 * scale, [0.10, 0.11, 0.14, 0.72]);
             let border_color = if is_selected {
                 [1.0, 0.76, 0.32, 0.65]
@@ -417,7 +392,7 @@ fn render_details(
 
             // Line 1: Medal badge + nickname + clock icon + active time
             let line1_y = (cy_top + 9.5) * scale;
-            let medal_cx = (card_x + 11.5) * scale;
+            let medal_cx = 11.5 * scale;
             canvas.fill_circle(medal_cx, line1_y, 5.2 * scale, medal_colors[idx.min(2)]);
             let rank = format!("{}", idx + 1);
             let rw = font.measure_text(&rank, 7.5 * scale);
@@ -431,24 +406,17 @@ fn render_details(
             );
 
             let name = truncate_chars(&peer.nickname, 6);
-            canvas.draw_text_centered(
-                font,
-                &name,
-                (card_x + 19.5) * scale,
-                line1_y,
-                9.5 * scale,
-                gold_text,
-            );
+            canvas.draw_text_centered(font, &name, 19.5 * scale, line1_y, 9.5 * scale, gold_text);
 
             let time_text = format_time(peer.today.active_sec);
             let tw = font.measure_text(&time_text, 9.0 * scale);
-            let time_x = (card_x + card_w - 7.5) * scale - tw;
+            let time_x = (card_w - 7.5) * scale - tw;
             canvas.draw_text_centered(font, &time_text, time_x, line1_y, 9.0 * scale, white_text);
             canvas.draw_clock_icon(time_x - 10.5 * scale, line1_y, scale, muted_icon);
 
             // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks
             let line2_y = (cy_top + 22.0) * scale;
-            let mut pen_x = card_x + 8.0;
+            let mut pen_x = 8.0;
             canvas.draw_keyboard_icon(pen_x * scale, line2_y, scale * 0.9, muted_icon);
             pen_x += 12.5;
             let k_text = format_number(peer.today.key_presses);
@@ -462,171 +430,8 @@ fn render_details(
             targets.push(HudTarget {
                 plugin: plugin_id.to_owned(),
                 id: format!("peer_select:{}", peer.client_id),
-                rect: HudRect::new(
-                    (x + card_x) * scale,
-                    (y + cy_top) * scale,
-                    card_w * scale,
-                    card_row_h * scale,
-                ),
+                rect: HudRect::new(x * scale, (y + cy_top) * scale, card_w * scale, card_row_h * scale),
             });
-        }
-
-        if show_emoji_bar {
-            let bar_y = cards_h + bar_gap;
-            let bar_x = match pos {
-                "top-right" | "bottom-right" => (total_w - bar_w).max(0.0),
-                _ => 0.0,
-            };
-            let actual_bar_w = bar_w.min(total_w);
-            let bar_rect = HudRect::new(
-                bar_x * scale,
-                bar_y * scale,
-                actual_bar_w * scale,
-                bar_h * scale,
-            );
-            canvas.fill_rounded_rect(bar_rect, 8.0 * scale, [0.08, 0.10, 0.13, 0.88]);
-            canvas.stroke_rounded_rect(bar_rect, 8.0 * scale, [1.0, 1.0, 1.0, 0.14], scale);
-
-            let mut tile_start_x = bar_x + emoji_pad_x;
-            if has_pages {
-                let prev_rect = HudRect::new(
-                    tile_start_x * scale,
-                    (bar_y + emoji_pad_y) * scale,
-                    nav_w * scale,
-                    emoji_tile * scale,
-                );
-                let prev_color = if cur_page > 0 {
-                    [1.0, 1.0, 1.0, 0.86]
-                } else {
-                    [1.0, 1.0, 1.0, 0.30]
-                };
-                let lw = font.measure_text("<", 9.0 * scale);
-                canvas.draw_text_centered(
-                    font,
-                    "<",
-                    prev_rect.x + (prev_rect.width - lw) * 0.5,
-                    prev_rect.y + prev_rect.height * 0.5,
-                    9.0 * scale,
-                    prev_color,
-                );
-                targets.push(HudTarget {
-                    plugin: plugin_id.to_owned(),
-                    id: "tray_prev".to_owned(),
-                    rect: HudRect::new(
-                        (x + tile_start_x) * scale,
-                        (y + bar_y + emoji_pad_y) * scale,
-                        nav_w * scale,
-                        emoji_tile * scale,
-                    ),
-                });
-                tile_start_x += nav_w + nav_gap;
-            }
-
-            for (slot_idx, global_idx) in (start_idx..end_idx).enumerate() {
-                let emoji = &scene.tray_emojis[global_idx];
-                let tx = tile_start_x + slot_idx as f32 * (emoji_tile + emoji_gap);
-                let ty = bar_y + emoji_pad_y;
-                if tx + emoji_tile > bar_x + actual_bar_w {
-                    break;
-                }
-                let trect = HudRect::new(
-                    tx * scale,
-                    ty * scale,
-                    emoji_tile * scale,
-                    emoji_tile * scale,
-                );
-                canvas.fill_rounded_rect(trect, 5.0 * scale, [1.0, 1.0, 1.0, 0.08]);
-                if let Some((ew, eh, ergba)) = color_emoji_bitmap(emoji, 14.5 * scale) {
-                    let ox = (trect.x + (trect.width - ew as f32) * 0.5).round() as i64;
-                    let oy = (trect.y + (trect.height - eh as f32) * 0.5).round() as i64;
-                    canvas.blit_premul_alpha(ox, oy, ew, eh, &ergba, 1.0);
-                } else {
-                    let label = sanitize_bubble_emoji(emoji, font);
-                    let rgb = emoji_tint(emoji);
-                    let ep = 12.5 * scale;
-                    let lw = font.measure_text(&label, ep);
-                    canvas.draw_text_centered(
-                        font,
-                        &label,
-                        trect.x + (trect.width - lw) * 0.5,
-                        trect.y + trect.height * 0.5,
-                        ep,
-                        [rgb[0], rgb[1], rgb[2], 0.98],
-                    );
-                }
-                targets.push(HudTarget {
-                    plugin: plugin_id.to_owned(),
-                    id: format!("react_emoji:{global_idx}"),
-                    rect: HudRect::new(
-                        (x + tx) * scale,
-                        (y + ty) * scale,
-                        emoji_tile * scale,
-                        emoji_tile * scale,
-                    ),
-                });
-            }
-
-            if has_pages {
-                let next_x = bar_x + actual_bar_w - emoji_pad_x - nav_w;
-                let next_rect = HudRect::new(
-                    next_x * scale,
-                    (bar_y + emoji_pad_y) * scale,
-                    nav_w * scale,
-                    emoji_tile * scale,
-                );
-                let next_color = if cur_page + 1 < page_count {
-                    [1.0, 1.0, 1.0, 0.86]
-                } else {
-                    [1.0, 1.0, 1.0, 0.30]
-                };
-                let rw = font.measure_text(">", 9.0 * scale);
-                canvas.draw_text_centered(
-                    font,
-                    ">",
-                    next_rect.x + (next_rect.width - rw) * 0.5,
-                    next_rect.y + next_rect.height * 0.5,
-                    9.0 * scale,
-                    next_color,
-                );
-                targets.push(HudTarget {
-                    plugin: plugin_id.to_owned(),
-                    id: "tray_next".to_owned(),
-                    rect: HudRect::new(
-                        (x + next_x) * scale,
-                        (y + bar_y + emoji_pad_y) * scale,
-                        nav_w * scale,
-                        emoji_tile * scale,
-                    ),
-                });
-
-                // Sleek bottom scroll progress track matching 1.1.5 `.tray-progress`.
-                let track_x = bar_x + emoji_pad_x;
-                let track_w = (actual_bar_w - emoji_pad_x * 2.0).max(8.0);
-                let track_y = bar_y + bar_h - 3.5;
-                let track_h = 2.0;
-                canvas.fill_rounded_rect(
-                    HudRect::new(
-                        track_x * scale,
-                        track_y * scale,
-                        track_w * scale,
-                        track_h * scale,
-                    ),
-                    track_h * 0.5 * scale,
-                    [1.0, 1.0, 1.0, 0.14],
-                );
-                let seg_w = track_w / page_count as f32;
-                let fill_x = track_x + seg_w * cur_page as f32;
-                canvas.fill_rounded_rect(
-                    HudRect::new(
-                        fill_x * scale,
-                        track_y * scale,
-                        seg_w * scale,
-                        track_h * scale,
-                    ),
-                    track_h * 0.5 * scale,
-                    [1.0, 1.0, 1.0, 0.65],
-                );
-            }
         }
 
         return Some(RenderedPart {
@@ -657,12 +462,7 @@ fn render_details(
             .x
             .min((logical_w - card_w - CORNER_MARGIN).max(CORNER_MARGIN)),
     };
-    let y = match pos {
-        "top-left" | "top-right" => {
-            (pill_rect.bottom() + 4.0).min((logical_h - card_h - 4.0).max(4.0))
-        }
-        _ => (pill_rect.y - card_h - 4.0).max(4.0),
-    };
+    let y = (pill_rect.bottom() + 3.0).min((logical_h - card_h - CORNER_MARGIN).max(4.0));
 
     let bmp_w = (card_w * scale).ceil().max(1.0) as u32;
     let bmp_h = (card_h * scale).ceil().max(1.0) as u32;
