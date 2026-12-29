@@ -54,6 +54,7 @@ pub(crate) struct OverlayWindowState {
     pub(crate) sizing: WindowSizing,
     pub(crate) drag: Option<ResizeDrag>,
     pub(crate) right_click_on_plugin_target: bool,
+    pub(crate) right_click_resize_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl OverlayWindow {
@@ -144,6 +145,7 @@ impl OverlayWindow {
             sizing,
             drag: None,
             right_click_on_plugin_target: false,
+            right_click_resize_enabled: None,
         });
         let hwnd = unsafe {
             CreateWindowExW(

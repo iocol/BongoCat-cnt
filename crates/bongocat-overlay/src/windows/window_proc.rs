@@ -398,6 +398,13 @@ pub(crate) unsafe extern "system" fn window_proc(
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         if begins_resize_drag(message) {
+            let allow_resize = state
+                .right_click_resize_enabled
+                .as_ref()
+                .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            if !allow_resize {
+                return LRESULT(0);
+            }
             // The base is converted with the window's current DPI rather than
             // the one it was created with, because a window that has moved to
             // another display has to scale from that display's pixels.

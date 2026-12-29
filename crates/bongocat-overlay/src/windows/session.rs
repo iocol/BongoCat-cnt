@@ -221,6 +221,7 @@ pub(crate) struct ProductOverlaySession {
     /// Where the window reports its own size and backing scale, so the plugin
     /// service composes a layer that matches the window it will be drawn into.
     pub(crate) hud_viewport_reporter: Option<HudViewportReporter>,
+    pub(crate) right_click_resize_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The plugin layer the model window draws and the hit-test data that
     /// belongs to it. It lives on the session rather than on the native overlay
     /// because the overlay is replaced on a model switch, and a panel that
@@ -267,6 +268,7 @@ impl ProductOverlaySession {
             hud_consumer,
             hud_interaction_sender,
             hud_viewport_reporter,
+            right_click_resize_enabled,
         } = interaction_sinks;
         validate_options(options)?;
         let initial_frame = render_consumer
@@ -292,6 +294,7 @@ impl ProductOverlaySession {
         // The plugin pointer route is attached after the window exists because
         // its sender has no meaning to a window that cannot yet receive a click.
         overlay.window._state.plugin_interaction_sender = hud_interaction_sender.clone();
+        overlay.window._state.right_click_resize_enabled = right_click_resize_enabled.clone();
         let mut frames_presented = 0;
         if runtime_client.snapshot().overlay_visible {
             if let Err(error) = overlay.draw(true).and_then(|()| overlay.set_visible(true)) {
@@ -337,6 +340,7 @@ impl ProductOverlaySession {
             hud_consumer,
             hud_interaction_sender,
             hud_viewport_reporter,
+            right_click_resize_enabled,
             hud_layer: OverlayPluginLayer::default(),
             hover: PointerHoverHide::default(),
             idle: IdleHide::default(),
@@ -822,6 +826,7 @@ impl ProductOverlaySession {
         // first click would find no control there.
         overlay.window._state.plugin_interaction_sender = self.hud_interaction_sender.clone();
         overlay.window._state.plugin_targets = self.hud_layer.targets().clone();
+        overlay.window._state.right_click_resize_enabled = self.right_click_resize_enabled.clone();
         let alpha = if options.window_mode {
             1.0
         } else {

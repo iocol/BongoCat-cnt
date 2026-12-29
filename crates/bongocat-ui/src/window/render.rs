@@ -487,6 +487,44 @@ impl Render for SettingsView {
                         ),
                     ),
                     SettingItem::new(
+                        if matches!(language, SettingsLanguage::ChineseSimplified) {
+                            "允许右键拖动缩放"
+                        } else {
+                            "Right-Click Drag to Resize"
+                        },
+                        SettingField::switch(
+                            {
+                                let view = view_entity.clone();
+                                move |app| {
+                                    view.read(app)
+                                        .cnt_service
+                                        .as_ref()
+                                        .is_none_or(|s| s.right_click_resize_enabled())
+                                }
+                            },
+                            {
+                                let view = view_entity.clone();
+                                move |value, app| {
+                                    view.update(app, |view, cx| {
+                                        if let Some(svc) = view.cnt_service.clone() {
+                                            cx.spawn(async move |_, cx| {
+                                                let _ = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        svc.set_right_click_resize_enabled(value)
+                                                    })
+                                                    .await;
+                                            })
+                                            .detach();
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            },
+                        ),
+                    )
+                    .disabled(pet_controls_disabled),
+                    SettingItem::new(
                         bongocat_i18n::text(
                             language.catalog_locale(),
                             "settings.overlay.hide_on_mouse_hover.label",

@@ -88,6 +88,9 @@ pub struct OverlayInteractionSinks {
     /// against the newest report. `None` disables plugin UI for the same reason
     /// the layer channel does.
     pub hud_viewport_reporter: Option<HudViewportReporter>,
+    /// Optional runtime toggle controlling whether right-button dragging resizes
+    /// the pet-mode overlay window. `None` defaults to enabled (upstream behavior).
+    pub right_click_resize_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ProductOverlaySession {
@@ -112,6 +115,7 @@ impl ProductOverlaySession {
                 hud_consumer: None,
                 hud_interaction_sender: None,
                 hud_viewport_reporter: None,
+                right_click_resize_enabled: None,
             },
         )
     }

@@ -75,6 +75,7 @@ impl ProductOverlaySession {
             hud_consumer,
             hud_interaction_sender,
             hud_viewport_reporter,
+            right_click_resize_enabled: _,
         } = interaction_sinks;
         validate_product_options(options)?;
         let initial_frame = render_consumer

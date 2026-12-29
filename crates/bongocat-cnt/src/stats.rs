@@ -830,6 +830,23 @@ impl StatsState {
         Ok(core.snapshot.clone())
     }
 
+    pub fn right_click_resize_enabled(&self) -> bool {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.store.meta("right_click_resize_enabled").ok().flatten())
+            .is_none_or(|value| value != "false")
+    }
+
+    pub fn set_right_click_resize_enabled(&self, enabled: bool) -> Result<(), String> {
+        let core = self
+            .core
+            .lock()
+            .map_err(|_| "stats state lock poisoned".to_string())?;
+        core.store
+            .set_meta("right_click_resize_enabled", if enabled { "true" } else { "false" })
+    }
+
     pub fn export_json(&self) -> Result<String, String> {
         let snapshot = self.snapshot()?;
         serde_json::to_string_pretty(&snapshot)
@@ -1645,6 +1662,22 @@ mod tests {
         assert_eq!(reopened.snapshot.daily_records["2026-12-01"].key_presses, 42);
         assert_eq!(reopened.snapshot.daily_records["2026-12-01"].mouse_clicks, 17);
         assert!(!reopened.snapshot.display.visible);
+    }
+
+    #[test]
+    fn right_click_resize_preference_persists_across_reopen() {
+        let dir = temp_dir("resize-pref");
+        let paths = CntPaths::from_data_dir(dir).unwrap();
+        let state = StatsState::initialize(&paths, crate::events::noop_sink()).unwrap();
+        assert!(state.right_click_resize_enabled());
+        state.set_right_click_resize_enabled(false).unwrap();
+        assert!(!state.right_click_resize_enabled());
+        drop(state);
+
+        let reopened = StatsState::initialize(&paths, crate::events::noop_sink()).unwrap();
+        assert!(!reopened.right_click_resize_enabled());
+        reopened.set_right_click_resize_enabled(true).unwrap();
+        assert!(reopened.right_click_resize_enabled());
     }
 
 }

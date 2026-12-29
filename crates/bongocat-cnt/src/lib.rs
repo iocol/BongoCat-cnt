@@ -21,7 +21,10 @@ pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
 pub use paths::CntPaths;
 pub use stats::{DailyRecord, StatsDisplay, StatsSnapshot, StatsState, StatsSummary};
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Single entry point owned by `bongocat-app` for all custom BongoCat-cnt features.
 #[derive(Clone)]
@@ -30,6 +33,7 @@ pub struct CntService {
     pub stats: StatsState,
     pub buddy: Arc<BuddyState>,
     pub emojis: EmojiStore,
+    right_click_resize: Arc<AtomicBool>,
     sink: CntEventSink,
 }
 
@@ -43,13 +47,28 @@ impl CntService {
         let stats = StatsState::initialize(&paths, sink.clone())?;
         let buddy = Arc::new(BuddyState::initialize(&paths, stats.clone(), sink.clone())?);
         let emojis = EmojiStore::initialize(&paths);
+        let right_click_resize = Arc::new(AtomicBool::new(stats.right_click_resize_enabled()));
         Ok(Self {
             paths,
             stats,
             buddy,
             emojis,
+            right_click_resize,
             sink,
         })
+    }
+
+    pub fn right_click_resize_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.right_click_resize)
+    }
+
+    pub fn right_click_resize_enabled(&self) -> bool {
+        self.right_click_resize.load(Ordering::Acquire)
+    }
+
+    pub fn set_right_click_resize_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.right_click_resize.store(enabled, Ordering::Release);
+        self.stats.set_right_click_resize_enabled(enabled)
     }
 
     pub fn sink(&self) -> CntEventSink {

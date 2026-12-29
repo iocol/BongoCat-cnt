@@ -406,6 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(_) => (None, None, None),
         };
+    let cnt_resize_flag = cnt_service.as_ref().map(|s| s.right_click_resize_flag());
     let cnt_pump_bridge = cnt_bridge.clone();
     let cnt_pump_runtime = application.runtime_client();
     application.install_process_panic_hook();
@@ -585,6 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hud_viewport_reporter: cnt_overlay_handles
                     .as_ref()
                     .map(|handles| handles.viewport_reporter.clone()),
+                right_click_resize_enabled: cnt_resize_flag,
             },
         ) {
             Ok(overlay) => overlay,
