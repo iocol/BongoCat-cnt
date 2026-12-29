@@ -43,6 +43,7 @@ const MAX_REACTION_QUEUE: usize = 32;
 #[derive(Clone, Debug)]
 pub(crate) struct ReactionTraySpec {
     pub(crate) emojis: Vec<String>,
+    pub(crate) target_nickname: String,
     pub(crate) scale: f32,
 }
 
@@ -279,11 +280,13 @@ impl CntBridge {
             return None;
         }
         let selected = state.emoji_bar_peer.as_deref()?;
-        if !state.peers.iter().any(|p| p.online && p.client_id == selected) {
-            return None;
-        }
+        let peer = state
+            .peers
+            .iter()
+            .find(|p| p.online && p.client_id == selected)?;
         Some(ReactionTraySpec {
             emojis,
+            target_nickname: peer.nickname.clone(),
             scale: self.last_viewport.scale,
         })
     }
@@ -448,7 +451,8 @@ impl CntBridge {
                                     state.emoji_bar_peer = state
                                         .peers
                                         .iter()
-                                        .find(|p| p.online)
+                                        .filter(|p| p.online)
+                                        .max_by_key(|p| p.today.key_presses + p.today.mouse_clicks)
                                         .map(|p| p.client_id.clone());
                                 }
                             } else {

@@ -1101,6 +1101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         tray_h,
                                         spec.scale,
                                         &spec.emojis,
+                                        &spec.target_nickname,
                                     );
                                 }
                             } else if let Some(tray) = reaction_tray.as_mut() {

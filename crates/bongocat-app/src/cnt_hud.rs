@@ -348,7 +348,7 @@ fn render_details(
         // The emoji tray itself renders in its own native layered window directly below the cat!
         let card_row_h = 31.0;
         let row_gap = 3.0;
-        let card_w = 132.0_f32.min((logical_w - 8.0).max(96.0));
+        let card_w = 138.0_f32.min((logical_w - 8.0).max(96.0));
         let cards_h =
             online.len() as f32 * card_row_h + (online.len().saturating_sub(1)) as f32 * row_gap;
 
@@ -382,13 +382,18 @@ fn render_details(
             let cy_top = idx as f32 * (card_row_h + row_gap);
             let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
             let r = HudRect::new(0.0, cy_top * scale, card_w * scale, card_row_h * scale);
-            canvas.fill_rounded_rect(r, 8.0 * scale, [0.10, 0.11, 0.14, 0.72]);
-            let border_color = if is_selected {
-                [1.0, 0.76, 0.32, 0.65]
+            let fill_color = if is_selected {
+                [0.22, 0.17, 0.07, 0.86]
             } else {
-                [1.0, 1.0, 1.0, 0.16]
+                [0.10, 0.11, 0.14, 0.72]
             };
-            canvas.stroke_rounded_rect(r, 8.0 * scale, border_color, scale);
+            canvas.fill_rounded_rect(r, 8.0 * scale, fill_color);
+            let (border_color, border_w) = if is_selected {
+                ([1.0, 0.80, 0.28, 0.96], (1.6 * scale).max(1.5))
+            } else {
+                ([1.0, 1.0, 1.0, 0.16], scale)
+            };
+            canvas.stroke_rounded_rect(r, 8.0 * scale, border_color, border_w);
 
             // Line 1: Medal badge + nickname + clock icon + active time
             let line1_y = (cy_top + 9.5) * scale;
@@ -426,6 +431,27 @@ fn render_details(
             pen_x += 8.8;
             let m_text = format_number(peer.today.mouse_clicks);
             canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, 9.5 * scale, white_text);
+
+            if is_selected {
+                let badge_w = 15.0 * scale;
+                let badge_h = 11.5 * scale;
+                let bx = (card_w - 6.0) * scale - badge_w;
+                let by = line2_y - badge_h * 0.5;
+                canvas.fill_rounded_rect(
+                    HudRect::new(bx, by, badge_w, badge_h),
+                    4.0 * scale,
+                    [1.0, 0.78, 0.24, 0.95],
+                );
+                let bw = font.measure_text("发", 8.0 * scale);
+                canvas.draw_text_centered(
+                    font,
+                    "发",
+                    bx + (badge_w - bw) * 0.5,
+                    line2_y,
+                    8.0 * scale,
+                    [0.12, 0.10, 0.06, 0.98],
+                );
+            }
 
             targets.push(HudTarget {
                 plugin: plugin_id.to_owned(),

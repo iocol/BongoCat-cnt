@@ -61,6 +61,40 @@ impl TrayMetrics {
     }
 }
 
+fn tray_font() -> Option<&'static crate::gdi_font::GdiFont> {
+    static TRAY_FONT: OnceLock<Option<crate::gdi_font::GdiFont>> = OnceLock::new();
+    TRAY_FONT
+        .get_or_init(crate::gdi_font::GdiFont::new_system_ui)
+        .as_ref()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Returns `(track_left_px, Option<chip_width_px>)` reserving space for the left target chip.
+fn track_layout(width: u32, scale: f32, target_nickname: &str) -> (f32, Option<f32>) {
+    let m = TrayMetrics::from_scale(scale);
+    let label = truncate_chars(target_nickname, 5);
+    if label.is_empty() {
+        return (m.pad_x, None);
+    }
+    let font_px = 10.0 * scale;
+    let text_w = tray_font()
+        .map(|f| f.measure_text(&label, font_px))
+        .unwrap_or_else(|| label.chars().count() as f32 * 8.5 * scale);
+    let dot_space = 8.0 * scale;
+    let max_chip_w = (width as f32 * 0.34).max(32.0 * scale);
+    let chip_w = (dot_space + text_w + 10.0 * scale).clamp(32.0 * scale, max_chip_w);
+    (m.pad_x + chip_w + 6.0 * scale, Some(chip_w))
+}
+
 fn content_width_px(emoji_count: usize, scale: f32) -> f32 {
     if emoji_count == 0 {
         return 0.0;
@@ -69,12 +103,14 @@ fn content_width_px(emoji_count: usize, scale: f32) -> f32 {
     emoji_count as f32 * m.tile_size + emoji_count.saturating_sub(1) as f32 * m.tile_gap
 }
 
-fn max_scroll_px(width: u32, emoji_count: usize, scale: f32) -> f32 {
+fn max_scroll_px(width: u32, emoji_count: usize, scale: f32, target_nickname: &str) -> f32 {
     let m = TrayMetrics::from_scale(scale);
-    let viewport_w = (width as f32 - m.pad_x * 2.0).max(0.0);
+    let (track_left, _) = track_layout(width, scale, target_nickname);
+    let viewport_w = (width as f32 - track_left - m.pad_x).max(0.0);
     (content_width_px(emoji_count, scale) - viewport_w).max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit_test_emoji(
     client_x: f32,
     client_y: f32,
@@ -83,18 +119,20 @@ fn hit_test_emoji(
     scale: f32,
     scroll_x: f32,
     emoji_count: usize,
+    target_nickname: &str,
 ) -> Option<usize> {
     if emoji_count == 0 {
         return None;
     }
     let m = TrayMetrics::from_scale(scale);
-    if client_x < m.pad_x || client_x >= width as f32 - m.pad_x {
+    let (track_left, _) = track_layout(width, scale, target_nickname);
+    if client_x < track_left || client_x >= width as f32 - m.pad_x {
         return None;
     }
     if client_y < m.pad_y || client_y >= m.pad_y + m.tile_size {
         return None;
     }
-    let local_x = client_x - m.pad_x - scroll_x;
+    let local_x = client_x - track_left - scroll_x;
     if local_x < 0.0 {
         return None;
     }
@@ -108,9 +146,16 @@ fn hit_test_emoji(
 }
 
 /// Returns `(thumb_offset_frac, thumb_width_frac)` for the bottom progress track.
-fn progress_bar_geometry(width: u32, emoji_count: usize, scale: f32, scroll_x: f32) -> (f32, f32) {
+fn progress_bar_geometry(
+    width: u32,
+    emoji_count: usize,
+    scale: f32,
+    scroll_x: f32,
+    target_nickname: &str,
+) -> (f32, f32) {
     let m = TrayMetrics::from_scale(scale);
-    let viewport_w = (width as f32 - m.pad_x * 2.0).max(1.0);
+    let (track_left, _) = track_layout(width, scale, target_nickname);
+    let viewport_w = (width as f32 - track_left - m.pad_x).max(1.0);
     let total_w = content_width_px(emoji_count, scale).max(viewport_w);
     let max_scroll = (total_w - viewport_w).max(0.0);
     if max_scroll <= 0.5 {
@@ -130,6 +175,7 @@ struct TrayState {
     height: u32,
     scale: f32,
     emojis: Vec<String>,
+    target_nickname: String,
     scroll_x: f32,
     hover_index: Option<usize>,
     tracking_leave: bool,
@@ -139,7 +185,12 @@ struct TrayState {
 
 impl TrayState {
     fn clamp_scroll(&mut self) {
-        let max_scroll = max_scroll_px(self.width, self.emojis.len(), self.scale);
+        let max_scroll = max_scroll_px(
+            self.width,
+            self.emojis.len(),
+            self.scale,
+            &self.target_nickname,
+        );
         self.scroll_x = self.scroll_x.clamp(-max_scroll, 0.0);
     }
 
@@ -152,6 +203,7 @@ impl TrayState {
             self.height,
             self.scale,
             &self.emojis,
+            &self.target_nickname,
             self.scroll_x,
             self.hover_index,
         );
@@ -298,6 +350,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 state.scale,
                 state.scroll_x,
                 state.emojis.len(),
+                &state.target_nickname,
             );
             if next_hover != state.hover_index {
                 state.hover_index = next_hover;
@@ -338,6 +391,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 state.scale,
                 state.scroll_x,
                 state.emojis.len(),
+                &state.target_nickname,
             ) {
                 state.events.push(ReactionTrayEvent::Click { index });
             }
@@ -368,6 +422,7 @@ impl ReactionTrayWindow {
             height: 0,
             scale: 1.0,
             emojis: Vec::new(),
+            target_nickname: String::new(),
             scroll_x: 0.0,
             hover_index: None,
             tracking_leave: false,
@@ -410,15 +465,18 @@ impl ReactionTrayWindow {
         height: u32,
         scale: f32,
         emojis: &[String],
+        target_nickname: &str,
     ) {
         let width = width.max(48);
         let height = height.max(24);
         let scale = scale.clamp(0.5, 4.0);
         let pos_changed = self.state.x != x || self.state.y != y;
+        let target_changed = self.state.target_nickname != target_nickname;
         let content_changed = self.state.width != width
             || self.state.height != height
             || (self.state.scale - scale).abs() > 0.001
             || self.state.emojis != emojis
+            || target_changed
             || !self.state.visible;
 
         if !pos_changed && !content_changed {
@@ -432,6 +490,11 @@ impl ReactionTrayWindow {
         self.state.scale = scale;
         if emojis_replaced {
             self.state.emojis = emojis.to_vec();
+            self.state.hover_index = None;
+        }
+        if target_changed {
+            self.state.target_nickname = target_nickname.to_owned();
+            self.state.scroll_x = 0.0;
             self.state.hover_index = None;
         }
         self.state.clamp_scroll();
@@ -495,6 +558,7 @@ pub(crate) fn render_tray_bgra(
     height: u32,
     scale: f32,
     emojis: &[String],
+    target_nickname: &str,
     scroll_x: f32,
     hover_index: Option<usize>,
 ) -> Vec<u8> {
@@ -530,12 +594,75 @@ pub(crate) fn render_tray_bgra(
         [1.0, 1.0, 1.0, 0.16],
     );
 
+    // 1b. Warm-gold target recipient badge so users always know who receives the emoji.
+    let (track_left, chip_w_opt) = track_layout(width, scale, target_nickname);
+    if let Some(chip_w) = chip_w_opt {
+        let chip_h = (22.0 * scale).min((bar_h - 6.0 * scale).max(14.0));
+        let chip_x = m.pad_x;
+        let chip_y = (bar_h - chip_h) * 0.5;
+        fill_rounded_rect_bgra(
+            &mut pixels,
+            width,
+            height,
+            chip_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            6.0 * scale,
+            [1.0, 0.78, 0.25, 0.22],
+        );
+        stroke_rounded_rect_bgra(
+            &mut pixels,
+            width,
+            height,
+            chip_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            6.0 * scale,
+            (1.0 * scale).max(1.0),
+            [1.0, 0.80, 0.30, 0.62],
+        );
+        // Active gold dot indicator.
+        fill_circle_bgra(
+            &mut pixels,
+            width,
+            height,
+            chip_x + 6.5 * scale,
+            chip_y + chip_h * 0.5,
+            2.1 * scale,
+            [1.0, 0.82, 0.28, 0.98],
+        );
+        let label = truncate_chars(target_nickname, 5);
+        if let Some(font) = tray_font() {
+            draw_text_centered_clipped_bgra(
+                &mut pixels,
+                width,
+                height,
+                font,
+                &label,
+                chip_x + 11.5 * scale,
+                chip_y + chip_h * 0.5,
+                10.0 * scale,
+                [1.0, 0.95, 0.82, 0.98],
+                (chip_x + chip_w - 3.0 * scale).ceil() as i64,
+            );
+        }
+        // Subtle vertical divider between target badge and emoji track.
+        let div_x = (track_left - 3.0 * scale).round() as i64;
+        let div_y0 = (7.0 * scale).round() as i64;
+        let div_y1 = (bar_h - 7.0 * scale).round() as i64;
+        for py in div_y0..div_y1 {
+            blend_bgra(&mut pixels, width, height, div_x, py, [1.0, 1.0, 1.0, 0.16]);
+        }
+    }
+
     // 2. Horizontally clipped full-color Fluent Emoji track.
-    let clip_left = m.pad_x.floor().max(0.0) as i64;
+    let clip_left = track_left.floor().max(0.0) as i64;
     let clip_right = (width as f32 - m.pad_x).ceil().min(width as f32) as i64;
     let stride = m.tile_size + m.tile_gap;
     for (idx, emoji) in emojis.iter().enumerate() {
-        let tx = m.pad_x + scroll_x + idx as f32 * stride;
+        let tx = track_left + scroll_x + idx as f32 * stride;
         let ty = m.pad_y;
         if tx + m.tile_size < clip_left as f32 || tx > clip_right as f32 {
             continue;
@@ -579,7 +706,7 @@ pub(crate) fn render_tray_bgra(
     }
 
     // 3. Bottom 2px scroll progress indicator matching `1.1.5` `.tray-progress`.
-    let max_scroll = max_scroll_px(width, emojis.len(), scale);
+    let max_scroll = max_scroll_px(width, emojis.len(), scale, target_nickname);
     if max_scroll > 0.5 && height as f32 > bar_h + 1.0 {
         let track_x = (10.0 * scale).min(width as f32 * 0.25);
         let track_w = (width as f32 - track_x * 2.0).max(8.0);
@@ -596,7 +723,8 @@ pub(crate) fn render_tray_bgra(
             track_h * 0.5,
             [1.0, 1.0, 1.0, 0.16],
         );
-        let (off_frac, width_frac) = progress_bar_geometry(width, emojis.len(), scale, scroll_x);
+        let (off_frac, width_frac) =
+            progress_bar_geometry(width, emojis.len(), scale, scroll_x, target_nickname);
         fill_rounded_rect_bgra(
             &mut pixels,
             width,
@@ -611,6 +739,81 @@ pub(crate) fn render_tray_bgra(
     }
 
     pixels
+}
+
+fn fill_circle_bgra(
+    pixels: &mut [u8],
+    cw: u32,
+    ch: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: [f32; 4],
+) {
+    let x0 = ((cx - radius - 1.0).floor() as i64).max(0);
+    let y0 = ((cy - radius - 1.0).floor() as i64).max(0);
+    let x1 = ((cx + radius + 1.0).ceil() as i64).min(i64::from(cw));
+    let y1 = ((cy + radius + 1.0).ceil() as i64).min(i64::from(ch));
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dy = py as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let mut painted = color;
+                painted[3] *= cov;
+                blend_bgra(pixels, cw, ch, px, py, painted);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_centered_clipped_bgra(
+    pixels: &mut [u8],
+    cw: u32,
+    ch: u32,
+    font: &crate::gdi_font::GdiFont,
+    text: &str,
+    x: f32,
+    center_y: f32,
+    size: f32,
+    color: [f32; 4],
+    clip_right: i64,
+) {
+    let ascent = font.line_metrics(size).ascent;
+    let baseline = center_y + ascent * 0.36;
+    let mut pen = x;
+    for character in text.chars() {
+        if !font.has_glyph(character) {
+            continue;
+        }
+        let (metrics, bitmap) = font.rasterize(character, size);
+        if !bitmap.is_empty() && bitmap.len() >= metrics.width.saturating_mul(metrics.height) {
+            for row in 0..metrics.height {
+                for col in 0..metrics.width {
+                    let cov = f32::from(bitmap[row * metrics.width + col]) / 255.0;
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let px = (pen + metrics.xmin as f32 + col as f32).round() as i64;
+                    if px >= clip_right {
+                        continue;
+                    }
+                    let py = (baseline - metrics.ymin as f32 - metrics.height as f32 + row as f32)
+                        .round() as i64;
+                    let mut painted = color;
+                    painted[3] *= cov;
+                    blend_bgra(pixels, cw, ch, px, py, painted);
+                }
+            }
+        }
+        pen += metrics.advance_width;
+        if pen >= clip_right as f32 {
+            break;
+        }
+    }
 }
 
 fn blend_bgra(pixels: &mut [u8], w: u32, h: u32, x: i64, y: i64, rgba: [f32; 4]) {
@@ -796,29 +999,38 @@ mod tests {
     #[test]
     fn tray_scroll_hit_test_and_progress_geometry_work() {
         let count = 12;
-        let max_scroll = max_scroll_px(220, count, 1.0);
+        let max_scroll = max_scroll_px(220, count, 1.0, "");
         assert!(max_scroll > 0.0);
-        assert_eq!(hit_test_emoji(10.0, 12.0, 220, 39, 1.0, 0.0, count), Some(0));
-        assert_eq!(hit_test_emoji(40.0, 12.0, 220, 39, 1.0, 0.0, count), Some(1));
-        assert_eq!(hit_test_emoji(10.0, 37.0, 220, 39, 1.0, 0.0, count), None);
+        assert_eq!(hit_test_emoji(10.0, 12.0, 220, 39, 1.0, 0.0, count, ""), Some(0));
+        assert_eq!(hit_test_emoji(40.0, 12.0, 220, 39, 1.0, 0.0, count, ""), Some(1));
+        assert_eq!(hit_test_emoji(10.0, 37.0, 220, 39, 1.0, 0.0, count, ""), None);
         // After scrolling left by one tile+gap (30px), x=10 hits tile 1.
-        assert_eq!(hit_test_emoji(10.0, 12.0, 220, 39, 1.0, -30.0, count), Some(1));
+        assert_eq!(hit_test_emoji(10.0, 12.0, 220, 39, 1.0, -30.0, count, ""), Some(1));
 
-        let (off0, w0) = progress_bar_geometry(220, count, 1.0, 0.0);
-        let (off_end, w_end) = progress_bar_geometry(220, count, 1.0, -max_scroll);
+        // With a target nickname badge, clicking the badge returns None.
+        let (track_left, chip_w) = track_layout(220, 1.0, "好友A");
+        assert!(chip_w.is_some());
+        assert_eq!(hit_test_emoji(10.0, 12.0, 220, 39, 1.0, 0.0, count, "好友A"), None);
+        assert_eq!(
+            hit_test_emoji(track_left + 4.0, 12.0, 220, 39, 1.0, 0.0, count, "好友A"),
+            Some(0)
+        );
+
+        let (off0, w0) = progress_bar_geometry(220, count, 1.0, 0.0, "");
+        let (off_end, w_end) = progress_bar_geometry(220, count, 1.0, -max_scroll, "");
         assert_eq!(off0, 0.0);
         assert!(w0 >= 0.15 && w0 < 1.0);
         assert!((off_end + w_end - 1.0).abs() < 0.01);
 
-        let (off_fit, w_fit) = progress_bar_geometry(400, 4, 1.0, 0.0);
+        let (off_fit, w_fit) = progress_bar_geometry(400, 4, 1.0, 0.0, "");
         assert_eq!((off_fit, w_fit), (0.0, 1.0));
     }
 
     #[test]
     fn render_tray_bgra_draws_dark_bar_and_color_emojis() {
         let emojis = vec!["🐱".to_owned(), "❤️".to_owned(), "👍".to_owned()];
-        let bgra = render_tray_bgra(220, 39, 1.0, &emojis, 0.0, Some(1));
-        assert_eq!(bgra.len(), 220 * 39 * 4);
+        let bgra = render_tray_bgra(240, 39, 1.0, &emojis, "PeerB", 0.0, Some(1));
+        assert_eq!(bgra.len(), 240 * 39 * 4);
         let any_opaque = bgra.chunks_exact(4).any(|p| p[3] > 150);
         assert!(any_opaque, "expected dark frosted bar pixels");
         let any_color = bgra
