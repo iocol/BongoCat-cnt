@@ -390,7 +390,8 @@ impl ProductOverlaySession {
         let next_options = self
             .options
             .with_runtime_settings(runtime_snapshot.overlay_settings);
-        if next_options != self.options {
+        let options_changed = next_options != self.options;
+        if options_changed {
             if self.options.requires_window_recreation(next_options) {
                 let bounds = self.overlay.window.bounds()?;
                 let bounds = if next_options.scale_percent != self.options.scale_percent {
@@ -461,7 +462,7 @@ impl ProductOverlaySession {
         // Plugin UI rides along with the model: the newest layer is taken before
         // the frame is drawn, and the window's own size is reported at the same
         // point so the next composed layer matches it.
-        self.take_plugin_layer()?;
+        let hud_changed = self.take_plugin_layer()?;
         if self.options.keep_inside_screen && !minimized {
             let bounds = self.overlay.window.bounds()?;
             // A box that is still outside the displays is only corrected once it
@@ -477,7 +478,7 @@ impl ProductOverlaySession {
         // Pointer routing and window opacity are applied every tick rather than
         // only when the settings change, because the hover hide and the idle
         // hide change both while the session keeps running.
-        self.update_hover_presentation(
+        let hover_changed = self.update_hover_presentation(
             self.options,
             runtime_snapshot.cursor.sample,
             runtime_snapshot.input.last_input_sequence,
@@ -495,6 +496,7 @@ impl ProductOverlaySession {
         } else {
             self.render_consumer.take_model_commit()
         };
+        let has_new_frame = next_frame.is_some();
         if let Some(frame) = next_frame {
             let model_changed = frame.model_generation != self.overlay.renderer.model_generation;
             if model_changed && !self.options.window_mode {
@@ -625,6 +627,14 @@ impl ProductOverlaySession {
         if minimized && self.overlay.window.is_visible() {
             return Ok(OverlayTickOutcome::Deferred(Duration::from_millis(100)));
         }
+        let needs_draw = self.frames_presented == 0
+            || options_changed
+            || hud_changed
+            || hover_changed
+            || has_new_frame;
+        if !needs_draw && self.overlay.window.is_visible() {
+            return Ok(OverlayTickOutcome::Presented);
+        }
         match self.overlay.draw(self.frames_presented == 0) {
             Ok(()) => self.retry_backoff.record_success(),
             Err(error) if error.is_temporary_presentation_unavailable() => {
@@ -673,7 +683,7 @@ impl ProductOverlaySession {
     /// so an empty read means "keep the layer on screen" rather than "draw
     /// nothing": taking the panel down between two publications is exactly the
     /// flash the user sees as a panel that disappears.
-    fn take_plugin_layer(&mut self) -> Result<(), OverlayError> {
+    fn take_plugin_layer(&mut self) -> Result<bool, OverlayError> {
         let width = self.overlay.renderer.width;
         let height = self.overlay.renderer.height;
         // The window reports its own numbers before the layer is drawn: the plugin
@@ -687,7 +697,7 @@ impl ProductOverlaySession {
             reporter.publish(HudViewport::new(width, height, scale));
         }
         let Some(consumer) = &self.hud_consumer else {
-            return Ok(());
+            return Ok(false);
         };
         let change = self
             .hud_layer
@@ -702,7 +712,7 @@ impl ProductOverlaySession {
             unsafe { upload_plugin_layer(&mut self.overlay.renderer, self.hud_layer.layer()) }
                 .map_err(windows_error("upload the plugin layer"))?;
         }
-        Ok(())
+        Ok(change.layer_replaced)
     }
 
     /// Publish the plugin hit-test data to the window procedure.
@@ -737,13 +747,8 @@ impl ProductOverlaySession {
         gamepad_axis_published: u64,
         pressed_modifiers: PressedModifiers,
         input_running: bool,
-    ) -> Result<(), OverlayError> {
+    ) -> Result<bool, OverlayError> {
         let bounds = self.overlay.window.bounds()?;
-        // Holding the configured modifier hands the pointer back to the user: the
-        // window stops passing events through and stops fading out, which is the
-        // only way to reach a cat that is configured to be invisible. The hold is
-        // read fresh every frame, so releasing the key restores both settings on
-        // the next one without either of them being touched.
         let held = options.hold_modifier_pressed(pressed_modifiers);
         let point = cursor
             .filter(|_| input_running && (!options.click_through || held))
@@ -753,20 +758,13 @@ impl ProductOverlaySession {
                     (sample.pointer.y - f64::from(bounds.y)) as f32,
                 )
             });
-        if self.hud_layer.update_pointer(point) {
+        let hover_layer_changed = self.hud_layer.update_pointer(point);
+        if hover_layer_changed {
             // SAFETY: the renderer and immediate context stay on their owner thread.
             unsafe { upload_plugin_layer(&mut self.overlay.renderer, self.hud_layer.layer()) }
                 .map_err(windows_error("upload the hovered plugin layer"))?;
         }
 
-        // A right-button resize drag keeps the overlay visible: the hover hide
-        // fades the window out and starts passing pointer events through, which
-        // would end the drag the window itself is running.
-        // The pointer's own position, not the one the model follows: hover hide
-        // asks whether the pointer is over the window, and `force_move`
-        // accumulates the model's position from relative motion, which is only an
-        // estimate of where the pointer is. Hit-testing the accumulated position
-        // made the hide depend on how the mouse travelled to the window.
         let pointer_inside = !self.overlay.window.is_resize_dragging()
             && cursor.is_some_and(|sample| {
                 pointer_inside_window(bounds, sample.pointer.x, sample.pointer.y)
@@ -794,12 +792,13 @@ impl ProductOverlaySession {
         } else {
             f32::from(options.opacity_percent) / 100.0 * (fade * idle_fade) as f32
         };
+        let alpha_changed = alpha != self.overlay.applied_alpha;
         self.overlay.apply_presentation(
             alpha,
             !options.window_mode
                 && ((options.click_through && !held) || self.hover.hidden() || self.idle.hidden()),
         )?;
-        Ok(())
+        Ok(hover_layer_changed || alpha_changed)
     }
 
     /// Create a native window that already carries the current hover fade.

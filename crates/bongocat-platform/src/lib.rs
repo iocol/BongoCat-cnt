@@ -83,6 +83,10 @@ pub use macos::{
     show_native_window, system_language, window_content_top_inset,
 };
 #[cfg(target_os = "windows")]
+mod gdi_font;
+#[cfg(target_os = "windows")]
+pub use gdi_font::{GdiFont, GdiGlyphMetrics, GdiLineMetrics, trim_process_working_set};
+#[cfg(target_os = "windows")]
 mod gilrs_gamepad;
 #[cfg(target_os = "windows")]
 mod windows;

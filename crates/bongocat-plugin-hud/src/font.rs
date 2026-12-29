@@ -43,6 +43,17 @@ const PLATFORM_FONT_CANDIDATES: &[(&str, u32)] = &[
 /// The first candidate that reads and parses wins, so a trimmed-down install
 /// that removed the preferred face still gets a usable one.
 pub fn load_platform_font() -> Result<HudFont, HudRendererError> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::{Arc, OnceLock};
+        static GDI_FONT: OnceLock<Option<Arc<bongocat_platform::GdiFont>>> = OnceLock::new();
+        if let Some(font) = GDI_FONT
+            .get_or_init(|| bongocat_platform::GdiFont::new_system_ui().map(Arc::new))
+            .clone()
+        {
+            return Ok(HudFont::from_windows_gdi(font));
+        }
+    }
     let mut last_error = None;
     for (path, collection_index) in PLATFORM_FONT_CANDIDATES {
         match std::fs::read(path) {

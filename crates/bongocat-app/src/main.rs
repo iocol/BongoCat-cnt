@@ -882,6 +882,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && window_handle.read(cx).is_err()
             {
                 cx.global_mut::<ProductCoordinator>().settings_window = None;
+                #[cfg(target_os = "windows")]
+                bongocat_platform::trim_process_working_set();
             }
             // Both product windows are destroyed on close. The update worker keeps
             // running independently, including while its window is gone.
@@ -1020,9 +1022,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let system_menu_client = settings_client.clone();
         let system_menu_action_client = system_menu_client.clone();
         if let Some(cnt_pump_bridge) = cnt_pump_bridge {
+            let cnt_idle_runtime = cnt_pump_runtime.clone();
             cx.spawn(async move |cx| {
+                let mut was_idle = false;
                 loop {
-                    Timer::after(Duration::from_millis(100)).await;
+                    let is_idle = cnt_idle_runtime.frame_scheduling().idle;
+                    if is_idle && !was_idle {
+                        #[cfg(target_os = "windows")]
+                        bongocat_platform::trim_process_working_set();
+                    }
+                    was_idle = is_idle;
+                    let delay = if is_idle {
+                        Duration::from_millis(1000)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    Timer::after(delay).await;
                     if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
                         break;
                     }
@@ -1034,10 +1049,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .detach();
         }
+        #[cfg(target_os = "windows")]
+        cx.spawn(async move |_| {
+            Timer::after(Duration::from_secs(4)).await;
+            bongocat_platform::trim_process_working_set();
+        })
+        .detach();
         cx.spawn(async move |cx| {
             let mut last_menu_revision = None;
             loop {
-                Timer::after(Duration::from_millis(50)).await;
+                Timer::after(Duration::from_millis(250)).await;
                 if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
                     break;
                 }
@@ -1086,7 +1107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let system_menu_failures = Arc::clone(&run_failures);
         cx.spawn(async move |cx| {
             loop {
-                Timer::after(Duration::from_millis(50)).await;
+                Timer::after(Duration::from_millis(120)).await;
                 if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
                     break;
                 }                while let Ok(request) = status_icon_receiver.try_recv() {
@@ -1187,7 +1208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "windows")]
         cx.spawn(async move |cx| {
             loop {
-                Timer::after(Duration::from_millis(25)).await;
+                Timer::after(Duration::from_millis(200)).await;
                 if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
                     break;
                 }

@@ -864,7 +864,7 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                         &shutdown,
                     );
                 }
-                if overlay_visible && pending_model.is_none() {
+                if overlay_visible && pending_model.is_none() && (!published_idle || !active_motions.is_empty()) {
                     evaluate_renderer(
                         renderer.as_mut(),
                         compose_model_input(

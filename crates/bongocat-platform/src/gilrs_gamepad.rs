@@ -65,6 +65,10 @@ impl GilrsGamepad {
         }
     }
 
+    pub(crate) fn has_connected(&self) -> bool {
+        !self.backend_ids.is_empty()
+    }
+
     pub(crate) fn drain(
         &mut self,
         at: MonotonicMillis,

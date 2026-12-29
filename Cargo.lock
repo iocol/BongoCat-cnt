@@ -1066,6 +1066,7 @@ dependencies = [
 name = "bongocat-plugin-hud"
 version = "2.4.1"
 dependencies = [
+ "bongocat-platform",
  "bongocat-plugin-sdk",
  "fontdue",
  "thiserror 2.0.21",

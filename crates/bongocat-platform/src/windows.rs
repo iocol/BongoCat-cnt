@@ -71,6 +71,7 @@ const CAPTURE_QUEUE_CAPACITY: usize = 256;
 const SERVICE_TICK_TIMER: usize = 1;
 const RECONCILIATION_TIMER: usize = 2;
 const SERVICE_TICK_MS: u32 = 16;
+const SERVICE_TICK_IDLE_MS: u32 = 250;
 const RECONCILIATION_INTERVAL_MS: u32 = 250;
 const REQUIRED_MISSING_CONFIRMATIONS: u8 = 2;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -333,6 +334,9 @@ struct WindowState {
     /// sample is built.
     pending_cursor_delta: CursorDelta,
     started: Instant,
+    last_gamepad_poll: Instant,
+    last_input_at: Instant,
+    service_tick_idle: bool,
     queue: VecDeque<CapturedEvent>,
     candidates: BTreeMap<InputControl, SystemControl>,
     missing_confirmations: BTreeMap<InputControl, u8>,
@@ -361,6 +365,7 @@ impl WindowState {
         options: WorkerOptions,
     ) -> Self {
         let gamepad = GilrsGamepad::new(producer.clone(), gamepad_axis_producer);
+        let now = Instant::now();
         Self {
             producer,
             cursor_producer,
@@ -370,7 +375,10 @@ impl WindowState {
             force_move,
             cursor_force_move: CursorForceMoveState::default(),
             pending_cursor_delta: CursorDelta::default(),
-            started: Instant::now(),
+            started: now,
+            last_gamepad_poll: now,
+            last_input_at: now,
+            service_tick_idle: false,
             queue: VecDeque::with_capacity(CAPTURE_QUEUE_CAPACITY),
             candidates: BTreeMap::new(),
             missing_confirmations: BTreeMap::new(),
@@ -594,14 +602,19 @@ impl WindowState {
             }
         }
 
-        if let Err(error) = self.gamepad.drain(self.monotonic(), &mut self.diagnostics) {
-            match error {
-                InputPublishError::QueueFull(_) => self.request_recovery(),
-                InputPublishError::RuntimeStopped(_) => {
-                    self.terminal_error = Some(PlatformInputError::RuntimeStopped)
+        let poll_gamepad = self.gamepad.has_connected()
+            || self.last_gamepad_poll.elapsed() >= Duration::from_millis(500);
+        if poll_gamepad {
+            self.last_gamepad_poll = Instant::now();
+            if let Err(error) = self.gamepad.drain(self.monotonic(), &mut self.diagnostics) {
+                match error {
+                    InputPublishError::QueueFull(_) => self.request_recovery(),
+                    InputPublishError::RuntimeStopped(_) => {
+                        self.terminal_error = Some(PlatformInputError::RuntimeStopped)
+                    }
                 }
+                return;
             }
-            return;
         }
 
         while let Some(event) = self.queue.pop_front() {
@@ -1098,6 +1111,21 @@ unsafe fn run_input_worker_inner(
             DispatchMessageW(&message);
         }
         state.service_tick();
+        let want_idle = !state.gamepad.has_connected()
+            && state.queue.is_empty()
+            && !state.pointer_dirty
+            && state.last_input_at.elapsed() >= Duration::from_secs(2);
+        if want_idle != state.service_tick_idle {
+            state.service_tick_idle = want_idle;
+            let interval = if want_idle {
+                SERVICE_TICK_IDLE_MS
+            } else {
+                SERVICE_TICK_MS
+            };
+            unsafe {
+                let _ = SetTimer(Some(window), SERVICE_TICK_TIMER, interval, None);
+            }
+        }
         if state.terminal_error.is_some() {
             let _ = unsafe { DestroyWindow(window) };
         }
@@ -1178,6 +1206,13 @@ unsafe extern "system" fn window_proc(
     let outcome = catch_unwind(AssertUnwindSafe(|| match message {
         WM_INPUT if !state.is_null() => {
             let state = unsafe { &mut *state };
+            state.last_input_at = Instant::now();
+            if state.service_tick_idle {
+                state.service_tick_idle = false;
+                unsafe {
+                    let _ = SetTimer(Some(window), SERVICE_TICK_TIMER, SERVICE_TICK_MS, None);
+                }
+            }
             match unsafe { read_raw_input(lparam) } {
                 Ok(Some(packet)) => state.capture_raw_input(packet),
                 Ok(None) => {}

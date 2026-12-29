@@ -211,6 +211,12 @@ impl StatsStore {
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(db_error)?;
+        connection
+            .pragma_update(None, "cache_size", -512)
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(db_error)?;
         let store = Self { connection };
         store.create_schema().map_err(db_error)?;
         Ok(store)
@@ -223,6 +229,12 @@ impl StatsStore {
             .map_err(db_error)?;
         connection
             .pragma_update(None, "synchronous", "FULL")
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "cache_size", -512)
+            .map_err(db_error)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
             .map_err(db_error)?;
         let store = Self { connection };
         store.create_schema().map_err(db_error)?;
@@ -818,7 +830,7 @@ fn spawn_stats_worker(sink: CntEventSink, state: StatsState) {
             let mut emitted_revision = 0_u64;
 
             loop {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(1000));
                 let now = Instant::now();
                 let should_tick = now.duration_since(last_tick) >= Duration::from_secs(1);
                 if should_tick {

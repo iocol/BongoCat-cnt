@@ -311,7 +311,7 @@ fn run(
         input_events,
         endpoint,
         hud,
-        compositor: load_platform_font().ok().map(HudCompositor::new),
+        compositor: None,
         error,
         interaction_failures: Default::default(),
         last_signature: None,
@@ -391,7 +391,15 @@ impl Worker {
             self.dispatch_tick();
             self.manager.collect_updates();
             self.compose();
-            thread::park_timeout(LOOP_INTERVAL);
+            let has_active_work = !self.running_frames().is_empty()
+                || self.catalog_job.is_some()
+                || !self.install_jobs.is_empty()
+                || self.icon_job.is_some();
+            thread::park_timeout(if has_active_work {
+                LOOP_INTERVAL
+            } else {
+                Duration::from_millis(500)
+            });
         }
         self.endpoint.close();
         if let Some(job) = self.catalog_job.take() {
@@ -1033,9 +1041,6 @@ impl Worker {
 
     /// Publish the plugins' current views only when their composed input changed.
     fn compose(&mut self) {
-        let Some(compositor) = self.compositor.as_ref() else {
-            return;
-        };
         let viewport = self.hud.viewport.latest();
         let frames = if viewport.is_usable() {
             self.running_frames()
@@ -1049,6 +1054,17 @@ impl Worker {
         if self.last_signature.as_ref() == Some(&signature) {
             return;
         }
+        if frames.is_empty() {
+            self.last_signature = Some(signature);
+            self.hud.hud_producer.publish(HudLayer::empty());
+            return;
+        }
+        if self.compositor.is_none() {
+            self.compositor = load_platform_font().ok().map(HudCompositor::new);
+        }
+        let Some(compositor) = self.compositor.as_ref() else {
+            return;
+        };
         let layer = if viewport.is_usable() {
             compositor
                 .compose(viewport, &frames)

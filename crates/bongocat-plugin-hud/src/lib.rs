@@ -81,7 +81,13 @@ impl HudRect {
 
 /// A font the host loaded, and the sizes it can be drawn at.
 pub struct HudFont {
-    font: Font,
+    inner: HudFontInner,
+}
+
+enum HudFontInner {
+    Fontdue(Font),
+    #[cfg(target_os = "windows")]
+    WindowsGdi(std::sync::Arc<bongocat_platform::GdiFont>),
 }
 
 impl HudFont {
@@ -94,11 +100,43 @@ impl HudFont {
         };
         let font = Font::from_bytes(bytes, settings)
             .map_err(|error| HudRendererError::new(format!("cannot load panel font: {error}")))?;
-        Ok(Self { font })
+        Ok(Self {
+            inner: HudFontInner::Fontdue(font),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn from_windows_gdi(font: std::sync::Arc<bongocat_platform::GdiFont>) -> Self {
+        Self {
+            inner: HudFontInner::WindowsGdi(font),
+        }
     }
 
     pub(crate) fn rasterize(&self, character: char, size: f32) -> (fontdue::Metrics, Vec<u8>) {
-        self.font.rasterize(character, size)
+        match &self.inner {
+            HudFontInner::Fontdue(font) => font.rasterize(character, size),
+            #[cfg(target_os = "windows")]
+            HudFontInner::WindowsGdi(font) => {
+                let (m, bitmap) = font.rasterize(character, size);
+                (
+                    fontdue::Metrics {
+                        xmin: m.xmin,
+                        ymin: m.ymin,
+                        width: m.width,
+                        height: m.height,
+                        advance_width: m.advance_width,
+                        advance_height: 0.0,
+                        bounds: fontdue::OutlineBounds {
+                            xmin: m.xmin as f32,
+                            ymin: m.ymin as f32,
+                            width: m.width as f32,
+                            height: m.height as f32,
+                        },
+                    },
+                    bitmap,
+                )
+            }
+        }
     }
 
     /// Whether this face can draw `character`.
@@ -108,18 +146,34 @@ impl HudFont {
     /// is arbitrary UTF-8, so that box would appear as a placeholder next to the
     /// real text instead of the character the plugin asked for.
     pub fn has_glyph(&self, character: char) -> bool {
-        self.font.has_glyph(character)
+        match &self.inner {
+            HudFontInner::Fontdue(font) => font.has_glyph(character),
+            #[cfg(target_os = "windows")]
+            HudFontInner::WindowsGdi(font) => font.has_glyph(character),
+        }
     }
 
     pub(crate) fn line_metrics(&self, size: f32) -> fontdue::LineMetrics {
-        self.font
-            .horizontal_line_metrics(size)
-            .unwrap_or(fontdue::LineMetrics {
-                ascent: size * 0.8,
-                descent: -size * 0.2,
-                line_gap: 0.0,
-                new_line_size: size,
-            })
+        match &self.inner {
+            HudFontInner::Fontdue(font) => font
+                .horizontal_line_metrics(size)
+                .unwrap_or(fontdue::LineMetrics {
+                    ascent: size * 0.8,
+                    descent: -size * 0.2,
+                    line_gap: 0.0,
+                    new_line_size: size,
+                }),
+            #[cfg(target_os = "windows")]
+            HudFontInner::WindowsGdi(font) => {
+                let lm = font.line_metrics(size);
+                fontdue::LineMetrics {
+                    ascent: lm.ascent,
+                    descent: lm.descent,
+                    line_gap: lm.line_gap,
+                    new_line_size: lm.new_line_size,
+                }
+            }
+        }
     }
 
     /// The advance width of a string at `size`, in logical pixels.
@@ -127,10 +181,15 @@ impl HudFont {
     /// A character the face cannot draw measures zero and takes no room, which
     /// is what keeps a skipped character from leaving a hole in a label.
     pub fn measure_text(&self, text: &str, size: f32) -> f32 {
-        text.chars()
-            .filter(|character| self.has_glyph(*character))
-            .map(|character| self.font.metrics(character, size).advance_width)
-            .sum()
+        match &self.inner {
+            HudFontInner::Fontdue(font) => text
+                .chars()
+                .filter(|character| font.has_glyph(*character))
+                .map(|character| font.metrics(character, size).advance_width)
+                .sum(),
+            #[cfg(target_os = "windows")]
+            HudFontInner::WindowsGdi(font) => font.measure_text(text, size),
+        }
     }
 
     /// The line height of `size`, in logical pixels.

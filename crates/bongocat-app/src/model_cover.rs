@@ -12,7 +12,7 @@ use super::*;
 /// The capture itself is a render of a few dozen frames; this only bounds how long a
 /// newly imported model shows the cover its source shipped before the captured one
 /// replaces it.
-pub(crate) const COVER_CAPTURE_POLL_INTERVAL_MS: u64 = 50;
+pub(crate) const COVER_CAPTURE_POLL_INTERVAL_MS: u64 = 500;
 
 /// Capture a model cover without owning the main thread for the whole capture.
 ///

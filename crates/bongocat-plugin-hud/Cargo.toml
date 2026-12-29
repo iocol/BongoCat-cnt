@@ -12,5 +12,8 @@ bongocat-plugin-sdk.workspace = true
 fontdue = "=0.9.4"
 thiserror.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+bongocat-platform.workspace = true
+
 [lints]
 workspace = true
