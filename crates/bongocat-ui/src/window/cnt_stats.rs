@@ -44,6 +44,7 @@ pub(crate) struct CntStatsPageState {
     pub(crate) calendar_year: i32,
     pub(crate) calendar_month: u32,
     pub(crate) selected_date: Option<String>,
+    pub(crate) hovered_date: Option<String>,
     pub(crate) confirm_reset: bool,
     pub(crate) confirm_restore: bool,
     pub(crate) busy: bool,
@@ -61,6 +62,7 @@ impl Default for CntStatsPageState {
             calendar_year: 2026,
             calendar_month: 1,
             selected_date: None,
+            hovered_date: None,
             confirm_reset: false,
             confirm_restore: false,
             busy: false,
@@ -171,6 +173,7 @@ fn intensity_color(intensity: u8, tokens: &Tokens, is_dark: bool) -> Hsla {
 pub(super) fn content(
     view: &mut SettingsView,
     language: SettingsLanguage,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let tokens = Tokens::from_theme(cx);
@@ -766,17 +769,27 @@ pub(super) fn content(
         calendar_card = calendar_card.child(header_row);
 
         let selected = view.cnt_stats.selected_date.clone();
+        let hovered_date = view.cnt_stats.hovered_date.clone();
+        let spring_policy = cx.theme().motion_tokens().spring_control;
         for week in cal.cells.chunks(7) {
-            let mut row = div().flex().gap_1();
+            let mut row = div().flex().gap_2();
             for cell in week {
                 let bg = intensity_color(cell.intensity, &tokens, is_dark);
                 let is_selected = selected.as_deref() == Some(cell.date.as_str());
-                let border_color = if is_selected {
+                let is_hovered = hovered_date.as_deref() == Some(cell.date.as_str());
+                let border_color = if is_selected || is_hovered {
                     tokens.accent
                 } else if cell.is_today {
                     tokens.text
                 } else {
                     tokens.border
+                };
+                let skirt_color = if is_selected {
+                    tokens.accent
+                } else if is_dark {
+                    gpui_kit::hsla(0.0, 0.0, 0.06, 0.88)
+                } else {
+                    gpui_kit::hsla(220.0 / 360.0, 0.14, 0.72, 0.95)
                 };
                 let text_color = if cell.intensity >= 3 {
                     gpui_kit::hsla(0.0, 0.0, 1.0, 1.0)
@@ -792,26 +805,31 @@ pub(super) fn content(
                     cell.key_presses > 0 || cell.mouse_clicks > 0 || cell.active_seconds > 0;
                 let has_gp = cell.gamepad_presses > 0 || cell.gamepad_stick_seconds > 0;
                 let cell_date = cell.date.clone();
-                let opacity = if cell.in_month { 1.0 } else { 0.4 };
+                let hover_date = cell.date.clone();
+                let opacity = if cell.in_month { 1.0 } else { 0.38 };
 
-                let mut inner = div()
-                    .id(SharedString::from(format!("cnt-cell-{}", cell.date)))
-                    .flex_1()
-                    .min_h(px(62.0))
-                    .rounded_sm()
+                // Spring-driven pop-out scale (~1.09x) + lift without shifting neighbors.
+                let lift = gpui_kit::base::spring(
+                    ("cnt-cal-keycap", cell.date.clone()),
+                    if is_hovered { 1.0_f32 } else { 0.0_f32 },
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let expand_x = 4.0 * lift;
+                let expand_y = 4.5 * lift;
+
+                let mut keycap_face = div()
+                    .w_full()
+                    .h_full()
+                    .rounded_md()
                     .border_1()
                     .border_color(border_color)
                     .bg(bg)
-                    .opacity(opacity)
-                    .p_1()
+                    .p_1p5()
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.cnt_stats.selected_date = Some(cell_date.clone());
-                        cx.notify();
-                    }))
                     .child(
                         div()
                             .text_xs()
@@ -841,10 +859,44 @@ pub(super) fn content(
                             .child(format!("杆{}", format_time(cell.gamepad_stick_seconds)));
                         cols = cols.child(gp_col);
                     }
-                    inner = inner.child(cols);
+                    keycap_face = keycap_face.child(cols);
                 }
 
-                row = row.child(inner);
+                // Mechanical keyboard keycap shell: darker bottom skirt + raised top face.
+                let keycap = div()
+                    .id(SharedString::from(format!("cnt-cell-{}", cell.date)))
+                    .absolute()
+                    .left(px(-expand_x))
+                    .right(px(-expand_x))
+                    .top(px(-expand_y - 2.0 * lift))
+                    .bottom(px(-expand_y + 2.0 * lift))
+                    .rounded_lg()
+                    .bg(skirt_color)
+                    .pb(px(4.0))
+                    .opacity(opacity)
+                    .cursor_pointer()
+                    .shadow_sm()
+                    .when(lift > 0.05, |el| el.shadow_lg())
+                    .active(|el| el.pb(px(1.5)).pt(px(2.5)))
+                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if view.cnt_stats.hovered_date.as_deref() != Some(hover_date.as_str()) {
+                                view.cnt_stats.hovered_date = Some(hover_date.clone());
+                                cx.notify();
+                            }
+                        } else if view.cnt_stats.hovered_date.as_deref() == Some(hover_date.as_str())
+                        {
+                            view.cnt_stats.hovered_date = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cnt_stats.selected_date = Some(cell_date.clone());
+                        cx.notify();
+                    }))
+                    .child(keycap_face);
+
+                row = row.child(div().flex_1().h(px(74.0)).relative().child(keycap));
             }
             calendar_card = calendar_card.child(row);
         }

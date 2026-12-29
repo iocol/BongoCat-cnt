@@ -357,6 +357,11 @@ pub struct SettingsView {
     /// come from the model catalog, so they are rebuilt on every snapshot.
     pub(crate) gamepad_connected_model_select: Entity<GamepadModelSelectState>,
     pub(crate) gamepad_disconnected_model_select: Entity<GamepadModelSelectState>,
+    pub(crate) overlay_scale_slider: Entity<gpui_kit::component::slider::SliderState>,
+    pub(crate) overlay_opacity_slider: Entity<gpui_kit::component::slider::SliderState>,
+    pub(crate) overlay_corner_radius_slider: Entity<gpui_kit::component::slider::SliderState>,
+    pub(crate) gamepad_stick_dead_zone_slider: Entity<gpui_kit::component::slider::SliderState>,
+    pub(crate) gamepad_trigger_dead_zone_slider: Entity<gpui_kit::component::slider::SliderState>,
     pub(crate) request_quit: Rc<dyn Fn(&mut App)>,
     /// Opens the update window and starts a check.
     pub(crate) request_update: SettingsWindowRequest,

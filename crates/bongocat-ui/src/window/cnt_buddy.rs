@@ -9,11 +9,34 @@
 
 use super::*;
 use bongocat_cnt::{
-    BuddyConfig, BuddyStatus, RelationshipSnapshot,
+    BuddyConfig, BuddyStatus, EmojiCategory, MAX_EMOJIS, RelationshipSnapshot, emoji_catalog,
+    emoji_zh_name,
     hud::{format_number, format_offline_duration, format_time},
 };
-use gpui_kit::component::Sizable;
-use std::time::{SystemTime, UNIX_EPOCH};
+use gpui_kit::{Animation, AnimationExt, component::Sizable};
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+struct EmojiDragPayload {
+    from_index: usize,
+    emoji: String,
+}
+
+impl Render for EmojiDragPayload {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(40.0))
+            .h(px(40.0))
+            .rounded_md()
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xl()
+            .child(self.emoji.clone())
+    }
+}
 
 const PRESET_EMOJIS_LIMIT: usize = 12;
 
@@ -50,6 +73,12 @@ pub(crate) struct CntBuddyPageState {
     pub(crate) custom_emoji_input: Option<Entity<InputState>>,
     pub(crate) palette_emoji_input: Option<Entity<InputState>>,
     pub(crate) invite_device_input: Option<Entity<InputState>>,
+    pub(crate) emoji_managing: bool,
+    pub(crate) emoji_selected: BTreeSet<usize>,
+    pub(crate) emoji_drag_over: Option<usize>,
+    pub(crate) emoji_library_open: bool,
+    pub(crate) emoji_library_category: EmojiCategory,
+    pub(crate) emoji_hovered_tip: Option<String>,
 }
 
 impl CntBuddyPageState {
@@ -1081,60 +1110,256 @@ pub(super) fn content(
     }
 
     let palette_items = service.emojis.list();
+    let palette_set: BTreeSet<String> = palette_items.iter().cloned().collect();
+    let total_palette = palette_items.len();
+    let managing = view.cnt_buddy.emoji_managing;
+    let selected_emojis = view.cnt_buddy.emoji_selected.clone();
+    let selected_count = selected_emojis.len();
+    let drag_over_idx = view.cnt_buddy.emoji_drag_over;
+    let library_open = view.cnt_buddy.emoji_library_open;
+    let library_cat = view.cnt_buddy.emoji_library_category;
+    let hovered_tip = view.cnt_buddy.emoji_hovered_tip.clone();
+    let all_selected = total_palette > 0 && selected_count == total_palette;
+
     let add_emoji_svc = service.clone();
     let reset_emoji_svc = service.clone();
-    let mut chips = div().flex().flex_wrap().gap_1p5();
-    let total_palette = palette_items.len();
+    let remove_many_svc = service.clone();
+
+    let mut header_actions = div().flex().items_center().gap_1p5();
+    if !managing {
+        header_actions = header_actions.child(
+            Button::new("cnt-em-reset")
+                .label(if is_zh { "恢复默认" } else { "Reset" })
+                .small()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    match reset_emoji_svc.emojis.reset_default() {
+                        Ok(_) => {
+                            view.cnt_buddy.emoji_selected.clear();
+                            view.cnt_buddy.error = None;
+                            view.cnt_buddy.notice = Some(if is_zh {
+                                "已恢复默认表情列表".to_owned()
+                            } else {
+                                "Emoji palette reset".to_owned()
+                            });
+                        }
+                        Err(e) => view.cnt_buddy.error = Some(e),
+                    }
+                    cx.notify();
+                })),
+        );
+    } else {
+        if total_palette > 0 {
+            header_actions = header_actions.child(
+                Button::new("cnt-em-select-all")
+                    .label(if all_selected {
+                        if is_zh { "取消全选" } else { "None" }
+                    } else if is_zh {
+                        "全选"
+                    } else {
+                        "All"
+                    })
+                    .small()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if all_selected {
+                            view.cnt_buddy.emoji_selected.clear();
+                        } else {
+                            view.cnt_buddy.emoji_selected = (0..total_palette).collect();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let rm_indices: Vec<usize> = selected_emojis.iter().copied().collect();
+        header_actions = header_actions.child(
+            Button::new("cnt-em-remove-batch")
+                .label(if is_zh {
+                    format!("删除 ({selected_count})")
+                } else {
+                    format!("Delete ({selected_count})")
+                })
+                .small()
+                .danger()
+                .disabled(selected_count == 0)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    match remove_many_svc.emojis.remove_many(&rm_indices) {
+                        Ok(_) => {
+                            view.cnt_buddy.emoji_selected.clear();
+                            view.cnt_buddy.error = None;
+                            view.cnt_buddy.notice = Some(if is_zh {
+                                "已删除选中表情".to_owned()
+                            } else {
+                                "Removed selected emojis".to_owned()
+                            });
+                        }
+                        Err(e) => view.cnt_buddy.error = Some(e),
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    header_actions = header_actions.child({
+        let btn = Button::new("cnt-em-manage")
+            .label(if managing {
+                if is_zh { "完成" } else { "Done" }
+            } else if is_zh {
+                "管理"
+            } else {
+                "Manage"
+            })
+            .small();
+        let btn = if managing { btn.primary() } else { btn };
+        btn.on_click(cx.listener(move |view, _, _, cx| {
+            view.cnt_buddy.emoji_managing = !view.cnt_buddy.emoji_managing;
+            view.cnt_buddy.emoji_selected.clear();
+            view.cnt_buddy.emoji_drag_over = None;
+            cx.notify();
+        }))
+    });
+
+    let mut emoji_grid = div().flex().flex_wrap().gap_2();
     for (idx, em) in palette_items.into_iter().enumerate() {
-        let left_svc = service.clone();
-        let right_svc = service.clone();
-        let rm_svc = service.clone();
-        chips = chips.child(
+        let is_sel = managing && selected_emojis.contains(&idx);
+        let is_drop_target = managing && drag_over_idx == Some(idx);
+        let tip_label = emoji_zh_name(&em)
+            .map(|n| format!("{em} {n}"))
+            .unwrap_or_else(|| em.clone());
+        let drop_svc = service.clone();
+        let drag_emoji = em.clone();
+        let border_col = if is_sel || is_drop_target {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        let bg_col = if is_sel {
+            tokens.accent.opacity(0.16)
+        } else {
+            tokens.overlay
+        };
+        let mut tile = div()
+            .id(SharedString::from(format!("cnt-em-tile-{idx}")))
+            .relative()
+            .w(px(46.0))
+            .h(px(46.0))
+            .rounded_md()
+            .border_1()
+            .border_color(border_col)
+            .bg(bg_col)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(is_sel || is_drop_target, |el| el.border_2())
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                if *hovered {
+                    if view.cnt_buddy.emoji_hovered_tip.as_deref() != Some(tip_label.as_str()) {
+                        view.cnt_buddy.emoji_hovered_tip = Some(tip_label.clone());
+                        cx.notify();
+                    }
+                } else if view.cnt_buddy.emoji_hovered_tip.as_deref() == Some(tip_label.as_str()) {
+                    view.cnt_buddy.emoji_hovered_tip = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if view.cnt_buddy.emoji_managing {
+                    if !view.cnt_buddy.emoji_selected.remove(&idx) {
+                        view.cnt_buddy.emoji_selected.insert(idx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .child(div().text_xl().child(em.clone()));
+
+        if managing {
+            let check_bg = if is_sel {
+                tokens.accent
+            } else {
+                tokens.overlay
+            };
+            tile = tile
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if is_sel { tokens.accent } else { tokens.border })
+                        .bg(check_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 1.0))
+                        .child(if is_sel { "✓" } else { "" }),
+                )
+                .on_drag(
+                    EmojiDragPayload {
+                        from_index: idx,
+                        emoji: drag_emoji,
+                    },
+                    |payload, _, _, cx| cx.new(|_| payload.clone()),
+                )
+                .drag_over::<EmojiDragPayload>(move |el, _, _, _| {
+                    el.border_2().border_color(tokens.accent)
+                })
+                .on_drop(cx.listener(move |view, payload: &EmojiDragPayload, _, cx| {
+                    view.cnt_buddy.emoji_drag_over = None;
+                    if let Err(e) = drop_svc.emojis.move_to(payload.from_index, idx) {
+                        view.cnt_buddy.error = Some(e);
+                    } else {
+                        view.cnt_buddy.emoji_selected.clear();
+                    }
+                    cx.notify();
+                }));
+
+            // Staggered organic micro-wobble animation matching v1.1.5 edit mode!
+            let phase = (idx as f32) * 0.73;
+            let animated = tile.with_animation(
+                SharedString::from(format!("cnt-em-wobble-{idx}")),
+                Animation::new(Duration::from_millis(420)).repeat(),
+                move |el, delta| {
+                    let angle = delta * std::f32::consts::TAU + phase;
+                    el.ml(px(angle.sin() * 1.4)).mt(px(angle.cos() * 0.8))
+                },
+            );
+            emoji_grid = emoji_grid.child(div().w(px(46.0)).h(px(46.0)).child(animated));
+        } else {
+            emoji_grid = emoji_grid.child(tile);
+        }
+    }
+
+    if total_palette < MAX_EMOJIS {
+        emoji_grid = emoji_grid.child(
             div()
+                .id("cnt-em-open-lib")
+                .w(px(46.0))
+                .h(px(46.0))
+                .rounded_md()
+                .border_1()
+                .border_dashed()
+                .border_color(if library_open {
+                    tokens.accent
+                } else {
+                    tokens.border
+                })
                 .flex()
                 .items_center()
-                .gap_1()
-                .rounded_sm()
-                .bg(tokens.overlay)
-                .px_2()
-                .py_1()
-                .child(div().text_sm().child(em))
-                .child(
-                    Button::new(SharedString::from(format!("cnt-em-left-{idx}")))
-                        .label("←")
-                        .small()
-                        .disabled(idx == 0)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Err(e) = left_svc.emojis.move_by(idx, -1) {
-                                view.cnt_buddy.error = Some(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("cnt-em-right-{idx}")))
-                        .label("→")
-                        .small()
-                        .disabled(idx + 1 >= total_palette)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Err(e) = right_svc.emojis.move_by(idx, 1) {
-                                view.cnt_buddy.error = Some(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("cnt-em-rm-{idx}")))
-                        .label("×")
-                        .small()
-                        .danger()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Err(e) = rm_svc.emojis.remove(idx) {
-                                view.cnt_buddy.error = Some(e);
-                            }
-                            cx.notify();
-                        })),
-                ),
+                .justify_center()
+                .cursor_pointer()
+                .text_lg()
+                .text_color(if library_open {
+                    tokens.accent
+                } else {
+                    tokens.muted
+                })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cnt_buddy.emoji_library_open = !view.cnt_buddy.emoji_library_open;
+                    cx.notify();
+                }))
+                .child(if library_open { "×" } else { "+" }),
         );
     }
 
@@ -1151,73 +1376,223 @@ pub(super) fn content(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(tokens.text)
-                        .child(if is_zh {
-                            format!("常用表情管理 ({total_palette})")
-                        } else {
-                            format!("Emoji Palette ({total_palette})")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(tokens.text)
+                                .child(if is_zh {
+                                    format!("🎨 表情管理 ({total_palette}/{MAX_EMOJIS})")
+                                } else {
+                                    format!("Emoji Manager ({total_palette}/{MAX_EMOJIS})")
+                                }),
+                        )
+                        .when_some(hovered_tip, |el, tip| {
+                            el.child(
+                                div()
+                                    .rounded_sm()
+                                    .bg(tokens.overlay)
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .text_xs()
+                                    .text_color(tokens.muted)
+                                    .child(tip),
+                            )
                         }),
                 )
-                .child(
-                    Button::new("cnt-em-reset")
-                        .label(if is_zh { "恢复默认" } else { "Reset" })
-                        .small()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            match reset_emoji_svc.emojis.reset_default() {
-                                Ok(_) => {
-                                    view.cnt_buddy.error = None;
-                                    view.cnt_buddy.notice = Some(if is_zh {
-                                        "已恢复默认表情列表".to_owned()
-                                    } else {
-                                        "Emoji palette reset".to_owned()
-                                    });
-                                }
-                                Err(e) => view.cnt_buddy.error = Some(e),
-                            }
-                            cx.notify();
-                        })),
-                ),
+                .child(header_actions),
         )
-        .child(chips);
+        .child(emoji_grid);
 
-    if let Some(palette_input) = view.cnt_buddy.palette_emoji_input.clone() {
+    if managing {
         emoji_card = emoji_card.child(
             div()
+                .text_xs()
+                .text_color(tokens.muted)
+                .child(if is_zh {
+                    "提示：拖动表情可调整顺序，点击勾选后可批量删除"
+                } else {
+                    "Tip: Drag tiles to reorder, click to select for batch delete"
+                }),
+        );
+    }
+
+    if library_open {
+        let cat = emoji_catalog();
+        let cat_entries = cat.by_category(library_cat);
+        let mut cat_tabs = div().flex().flex_wrap().gap_1p5();
+        for c in EmojiCategory::ALL {
+            let active = c == library_cat;
+            cat_tabs = cat_tabs.child(
+                div()
+                    .id(SharedString::from(format!("cnt-lib-cat-{}", c.label_en())))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if active { tokens.accent } else { tokens.border })
+                    .bg(if active {
+                        tokens.accent.opacity(0.16)
+                    } else {
+                        tokens.overlay
+                    })
+                    .px_2p5()
+                    .py(px(3.0))
+                    .text_xs()
+                    .text_color(if active { tokens.accent } else { tokens.muted })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cnt_buddy.emoji_library_category = c;
+                        cx.notify();
+                    }))
+                    .child(if is_zh { c.label_zh() } else { c.label_en() }),
+            );
+        }
+
+        let mut lib_grid = div().flex().flex_wrap().gap_1p5();
+        for (li, entry_emoji) in cat_entries.iter().enumerate() {
+            let added = palette_set.contains(entry_emoji.as_str());
+            let em_owned = entry_emoji.clone();
+            let tip_label = emoji_zh_name(entry_emoji)
+                .map(|n| format!("{entry_emoji} {n}"))
+                .unwrap_or_else(|| entry_emoji.clone());
+            let click_svc = service.clone();
+            let tile = div()
+                .id(SharedString::from(format!("cnt-lib-em-{}-{li}", library_cat.label_en())))
+                .w(px(38.0))
+                .h(px(38.0))
+                .rounded_md()
+                .bg(tokens.overlay)
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(div().w(px(180.0)).child(Input::new(&palette_input)))
-                .child(
-                    Button::new("cnt-em-add")
-                        .label(if is_zh { "添加表情" } else { "Add Emoji" })
-                        .small()
-                        .primary()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let val = view
-                                .cnt_buddy
-                                .palette_emoji_input
-                                .as_ref()
-                                .map(|i| i.read(cx).value().to_string())
-                                .unwrap_or_default();
-                            match add_emoji_svc.emojis.add(&val) {
-                                Ok(_) => {
-                                    view.cnt_buddy.error = None;
-                                    view.cnt_buddy.notice = Some(if is_zh {
-                                        format!("已添加表情：{}", val.trim())
-                                    } else {
-                                        format!("Added emoji: {}", val.trim())
-                                    });
-                                }
-                                Err(e) => view.cnt_buddy.error = Some(e),
-                            }
+                .justify_center()
+                .text_lg()
+                .when(added, |el| el.opacity(0.32))
+                .when(!added, |el| el.cursor_pointer())
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if view.cnt_buddy.emoji_hovered_tip.as_deref() != Some(tip_label.as_str()) {
+                            view.cnt_buddy.emoji_hovered_tip = Some(tip_label.clone());
                             cx.notify();
-                        })),
-                ),
-        );
+                        }
+                    } else if view.cnt_buddy.emoji_hovered_tip.as_deref() == Some(tip_label.as_str())
+                    {
+                        view.cnt_buddy.emoji_hovered_tip = None;
+                        cx.notify();
+                    }
+                }))
+                .when(!added, |el| {
+                    el.on_click(cx.listener(move |view, _, _, cx| {
+                        match click_svc.emojis.add(&em_owned) {
+                            Ok(_) => {
+                                view.cnt_buddy.error = None;
+                                view.cnt_buddy.notice = Some(if is_zh {
+                                    format!("已添加表情：{em_owned}")
+                                } else {
+                                    format!("Added emoji: {em_owned}")
+                                });
+                            }
+                            Err(e) => view.cnt_buddy.error = Some(e),
+                        }
+                        cx.notify();
+                    }))
+                })
+                .child(entry_emoji.clone());
+            lib_grid = lib_grid.child(tile);
+        }
+
+        let mut lib_panel = div()
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border)
+            .p_2p5()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(if is_zh {
+                                format!(
+                                    "表情库 · 共 {} 个（当前分类 {} 个）",
+                                    cat.total_count(),
+                                    cat_entries.len()
+                                )
+                            } else {
+                                format!(
+                                    "Emoji Library · {} total ({} in category)",
+                                    cat.total_count(),
+                                    cat_entries.len()
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("cnt-lib-close")
+                            .label(if is_zh { "收起" } else { "Close" })
+                            .small()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.cnt_buddy.emoji_library_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(cat_tabs)
+            .child(
+                div()
+                    .id("cnt-lib-scroll")
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .child(lib_grid),
+            );
+
+        if let Some(palette_input) = view.cnt_buddy.palette_emoji_input.clone() {
+            lib_panel = lib_panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(180.0)).child(Input::new(&palette_input)))
+                    .child(
+                        Button::new("cnt-em-add")
+                            .label(if is_zh { "手动添加" } else { "Add Custom" })
+                            .small()
+                            .primary()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let val = view
+                                    .cnt_buddy
+                                    .palette_emoji_input
+                                    .as_ref()
+                                    .map(|i| i.read(cx).value().to_string())
+                                    .unwrap_or_default();
+                                match add_emoji_svc.emojis.add(&val) {
+                                    Ok(_) => {
+                                        view.cnt_buddy.error = None;
+                                        view.cnt_buddy.notice = Some(if is_zh {
+                                            format!("已添加表情：{}", val.trim())
+                                        } else {
+                                            format!("Added emoji: {}", val.trim())
+                                        });
+                                    }
+                                    Err(e) => view.cnt_buddy.error = Some(e),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        emoji_card = emoji_card.child(lib_panel);
     }
 
     let mut root = div()

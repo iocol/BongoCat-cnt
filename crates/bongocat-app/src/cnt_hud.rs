@@ -19,9 +19,11 @@ use bongocat_plugin_hud::{HudFont, HudLayer, HudRect, HudTarget, HudViewport};
 const CORNER_MARGIN: f32 = 4.0;
 const PILL_FONT_SIZE: f32 = 10.5;
 const DETAIL_FONT_SIZE: f32 = 9.5;
-const BUBBLE_EMOJI_SIZE: f32 = 14.0;
-const BUBBLE_TEXT_SIZE: f32 = 11.0;
-const BUBBLE_BADGE_SIZE: f32 = 10.0;
+const BUBBLE_EMOJI_SIZE: f32 = 13.0;
+const BUBBLE_TEXT_SIZE: f32 = 10.5;
+const BUBBLE_BADGE_SIZE: f32 = 9.5;
+const CARD_SHUFFLE_ENTER_SECS: f32 = 0.38;
+const CARD_SHUFFLE_EXIT_SECS: f32 = 0.42;
 
 pub(crate) struct CntHudBubble<'a> {
     pub(crate) nickname: &'a str,
@@ -48,11 +50,6 @@ pub(crate) struct FloatingEmojiView<'a> {
     pub(crate) drift: f32,
 }
 
-pub(crate) struct HornView {
-    pub(crate) age_secs: f32,
-    pub(crate) ttl_remaining_secs: f32,
-}
-
 pub(crate) struct CntHudScene<'a> {
     pub(crate) summary: &'a StatsSummary,
     pub(crate) peers: &'a [PeerInfo],
@@ -61,7 +58,6 @@ pub(crate) struct CntHudScene<'a> {
     pub(crate) details_page: u8,
     pub(crate) emoji_bar_peer: Option<&'a str>,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
-    pub(crate) horn: Option<HornView>,
     pub(crate) floating_emojis: &'a [FloatingEmojiView<'a>],
 }
 
@@ -91,11 +87,11 @@ pub(crate) fn render_cnt_hud(
     let show_pill = scene.summary.display.visible;
     let online_count = scene.peers.iter().filter(|p| p.online).count();
 
-    if show_pill {
+    if show_pill || scene.bubble.is_some() {
         // Match `1.1.5` layout: pill ALWAYS sits above the buddy/details card!
         // For bottom corners with details open, lift the pill so the card sits flush at bottom:4px.
         let details_gap = 3.0_f32;
-        let details_h_estimate = if scene.details_open {
+        let details_h_estimate = if show_pill && scene.details_open {
             let is_buddies = scene.details_page % 2 == 1;
             let online_n = scene.peers.iter().filter(|p| p.online).count().min(3);
             if is_buddies && online_n > 0 {
@@ -107,23 +103,26 @@ pub(crate) fn render_cnt_hud(
         } else {
             0.0
         };
-        let bottom_offset = if scene.details_open {
+        let bottom_offset = if show_pill && scene.details_open {
             details_h_estimate + details_gap
         } else {
             0.0
         };
-        let (pill_part, pill_rect) = render_pill(
+        let (pill_parts, pill_rect) = render_pill_deck(
             font,
             viewport,
             plugin_id,
             scene.summary,
             scene.is_gamepad,
             online_count,
+            show_pill,
+            scene.bubble.as_ref(),
             logical_w,
             logical_h,
             bottom_offset,
         );
-        if scene.details_open
+        if show_pill
+            && scene.details_open
             && let Some(detail_part) = render_details(
                 font,
                 viewport,
@@ -136,23 +135,12 @@ pub(crate) fn render_cnt_hud(
         {
             parts.push(detail_part);
         }
-        parts.push(pill_part);
+        parts.extend(pill_parts);
     }
 
-    if let Some(bubble) = &scene.bubble
-        && let Some(bubble_part) = render_bubble(font, viewport, bubble, logical_w, logical_h)
+    if let Some(fountain_part) =
+        render_fountain(font, viewport, scene.floating_emojis, logical_w, logical_h)
     {
-        parts.push(bubble_part);
-    }
-
-    if let Some(fountain_part) = render_fountain_and_horn(
-        font,
-        viewport,
-        scene.horn.as_ref(),
-        scene.floating_emojis,
-        logical_w,
-        logical_h,
-    ) {
         parts.push(fountain_part);
     }
 
@@ -198,6 +186,346 @@ pub(crate) fn render_cnt_hud(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_pill_deck(
+    font: &HudFont,
+    viewport: HudViewport,
+    plugin_id: &str,
+    summary: &StatsSummary,
+    is_gamepad: bool,
+    online_count: usize,
+    show_pill: bool,
+    bubble: Option<&CntHudBubble<'_>>,
+    logical_w: f32,
+    logical_h: f32,
+    bottom_offset: f32,
+) -> (Vec<RenderedPart>, HudRect) {
+    let scale = viewport.scale;
+    let (mut stats_part, stats_rect) = render_pill(
+        font,
+        viewport,
+        plugin_id,
+        summary,
+        is_gamepad,
+        online_count,
+        logical_w,
+        logical_h,
+        bottom_offset,
+    );
+
+    let Some(bubble) = bubble else {
+        return (if show_pill { vec![stats_part] } else { Vec::new() }, stats_rect);
+    };
+
+    let (mut react_part, react_rect) = render_reaction_pill(
+        font,
+        viewport,
+        plugin_id,
+        summary,
+        bubble,
+        logical_w,
+        logical_h,
+        bottom_offset,
+    );
+
+    // Stacked 2-card shuffle ("叠卡抽换"):
+    // Enter: stats card lifts/shrinks/dims behind while reaction card shuffles to front.
+    // Hold:  reaction card stays solidly in front (no re-flip on combo increment).
+    // Exit:  reaction card lifts/shrinks/fades behind while stats card draws back to front.
+    #[derive(Clone, Copy)]
+    struct CardPose {
+        dx: f32,
+        dy: f32,
+        scale: f32,
+        alpha: f32,
+    }
+
+    let (stats_pose, react_pose, react_on_top) = if bubble.age_secs < CARD_SHUFFLE_ENTER_SECS {
+        let p = (bubble.age_secs / CARD_SHUFFLE_ENTER_SECS).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let arc = (p * std::f32::consts::PI).sin();
+        let stats_p = CardPose {
+            dx: 3.5 * arc + 2.5 * ease,
+            dy: -8.5 * arc - 3.5 * ease,
+            scale: 1.0 - 0.10 * ease,
+            alpha: 1.0 - 0.56 * ease,
+        };
+        let react_p = CardPose {
+            dx: -2.0 * (1.0 - ease),
+            dy: 5.5 * (1.0 - ease) - 2.0 * arc,
+            scale: 0.90 + 0.10 * ease,
+            alpha: (0.28 + 0.72 * ease).clamp(0.0, 1.0),
+        };
+        (stats_p, react_p, p >= 0.5)
+    } else if bubble.ttl_remaining_secs < CARD_SHUFFLE_EXIT_SECS {
+        let q = (1.0 - bubble.ttl_remaining_secs / CARD_SHUFFLE_EXIT_SECS).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - q).powi(3);
+        let arc = (q * std::f32::consts::PI).sin();
+        let react_p = CardPose {
+            dx: 3.5 * arc,
+            dy: -8.5 * arc - 3.0 * ease,
+            scale: 1.0 - 0.12 * ease,
+            alpha: (1.0 - ease).clamp(0.0, 1.0),
+        };
+        let stats_p = CardPose {
+            dx: 2.5 * (1.0 - ease),
+            dy: -3.5 * (1.0 - ease) + 2.5 * arc,
+            scale: 0.90 + 0.10 * ease,
+            alpha: (0.44 + 0.56 * ease).clamp(0.0, 1.0),
+        };
+        (stats_p, react_p, q < 0.5)
+    } else {
+        (
+            CardPose {
+                dx: 2.5,
+                dy: -3.5,
+                scale: 0.90,
+                alpha: 0.44,
+            },
+            CardPose {
+                dx: 0.0,
+                dy: 0.0,
+                scale: 1.0,
+                alpha: 1.0,
+            },
+            true,
+        )
+    };
+
+    let apply_pose = |part: &mut RenderedPart, pose: CardPose| {
+        if pose.alpha < 0.999 {
+            for px in part.pixels.chunks_exact_mut(4) {
+                for ch in px.iter_mut() {
+                    *ch = (f32::from(*ch) * pose.alpha).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        if (pose.scale - 1.0).abs() > 0.005 {
+            let new_w = ((part.width as f32) * pose.scale).round().max(1.0) as u32;
+            let new_h = ((part.height as f32) * pose.scale).round().max(1.0) as u32;
+            let scaled = resample_premul_bilinear(&part.pixels, part.width, part.height, new_w, new_h);
+            let old_w = part.width as f32;
+            let old_h = part.height as f32;
+            part.origin_x += (old_w - new_w as f32) * 0.5;
+            part.origin_y += (old_h - new_h as f32) * 0.5;
+            part.width = new_w;
+            part.height = new_h;
+            part.pixels = scaled;
+        }
+        part.origin_x += pose.dx * scale;
+        part.origin_y += pose.dy * scale;
+    };
+
+    let mut out = Vec::with_capacity(2);
+    if !show_pill {
+        // User hid the stats pill: show only the reaction card emerging/retracting.
+        react_part.targets.clear();
+        apply_pose(&mut react_part, react_pose);
+        if react_pose.alpha > 0.01 {
+            out.push(react_part);
+        }
+        return (out, stats_rect);
+    }
+
+    if react_on_top {
+        stats_part.targets.clear();
+        apply_pose(&mut stats_part, stats_pose);
+        apply_pose(&mut react_part, react_pose);
+        if stats_pose.alpha > 0.01 {
+            out.push(stats_part);
+        }
+        if react_pose.alpha > 0.01 {
+            out.push(react_part);
+        }
+        (out, HudRect::new(stats_rect.x, stats_rect.y, stats_rect.width.max(react_rect.width), stats_rect.height))
+    } else {
+        react_part.targets.clear();
+        apply_pose(&mut react_part, react_pose);
+        apply_pose(&mut stats_part, stats_pose);
+        if react_pose.alpha > 0.01 {
+            out.push(react_part);
+        }
+        if stats_pose.alpha > 0.01 {
+            out.push(stats_part);
+        }
+        (out, stats_rect)
+    }
+}
+
+fn resample_premul_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; dw as usize * dh as usize * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return dst;
+    }
+    let sx_ratio = sw as f32 / dw as f32;
+    let sy_ratio = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let i00 = ((y0 * sw + x0) * 4) as usize;
+            let i10 = ((y0 * sw + x1) * 4) as usize;
+            let i01 = ((y1 * sw + x0) * 4) as usize;
+            let i11 = ((y1 * sw + x1) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let top = f32::from(src[i00 + c]) * (1.0 - fx) + f32::from(src[i10 + c]) * fx;
+                let bot = f32::from(src[i01 + c]) * (1.0 - fx) + f32::from(src[i11 + c]) * fx;
+                dst[di + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reaction_pill(
+    font: &HudFont,
+    viewport: HudViewport,
+    plugin_id: &str,
+    summary: &StatsSummary,
+    bubble: &CntHudBubble<'_>,
+    logical_w: f32,
+    logical_h: f32,
+    bottom_offset: f32,
+) -> (RenderedPart, HudRect) {
+    let scale = viewport.scale;
+    let color_emoji = color_emoji_bitmap(bubble.emoji, 13.5 * scale);
+    let emoji_text = sanitize_bubble_emoji(bubble.emoji, font);
+    let nick_text = truncate_chars(bubble.nickname, 8);
+    let emoji_px = BUBBLE_EMOJI_SIZE * scale;
+    let text_px = BUBBLE_TEXT_SIZE * scale;
+    let badge_px = BUBBLE_BADGE_SIZE * scale;
+
+    let emoji_w = if let Some((ew, _, _)) = &color_emoji {
+        *ew as f32 / scale
+    } else {
+        font.measure_text(&emoji_text, emoji_px) / scale
+    };
+    let nick_w = font.measure_text(&nick_text, text_px) / scale;
+    let has_badge = bubble.combo >= 2;
+    let badge_text = if has_badge {
+        format!("×{}", bubble.combo)
+    } else {
+        String::new()
+    };
+    let badge_text_w = if has_badge {
+        font.measure_text(&badge_text, badge_px) / scale
+    } else {
+        0.0
+    };
+    let badge_w = if has_badge { badge_text_w + 8.0 } else { 0.0 };
+    let badge_h = 13.0;
+
+    let pad_x = 6.5;
+    let pill_h = 18.5;
+    let inner_w = emoji_w + 3.5 + nick_w + if has_badge { 4.5 + badge_w } else { 0.0 };
+    let pill_w = (inner_w + pad_x * 2.0)
+        .max(54.0)
+        .min((logical_w - 8.0).max(54.0));
+
+    let pos = summary.display.position.as_str();
+    let x = match pos {
+        "top-right" | "bottom-right" => (logical_w - pill_w - CORNER_MARGIN).max(2.0),
+        _ => CORNER_MARGIN,
+    };
+    let y = match pos {
+        "top-left" | "top-right" => CORNER_MARGIN,
+        _ => (logical_h - pill_h - CORNER_MARGIN - bottom_offset).max(2.0),
+    };
+
+    let border_pad = 2.0;
+    let bmp_w = ((pill_w + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
+    let bmp_h = ((pill_h + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
+    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+
+    let pill_rect = HudRect::new(
+        border_pad * scale,
+        border_pad * scale,
+        pill_w * scale,
+        pill_h * scale,
+    );
+    let radius = pill_rect.height * 0.5;
+    canvas.fill_rounded_rect(pill_rect, radius, [0.06, 0.07, 0.09, 0.80]);
+    canvas.stroke_rainbow_pill(pill_rect, radius, (1.4 * scale).max(1.0), 0.94);
+
+    let beat_t = (bubble.beat_age_secs / 0.24).clamp(0.0, 1.0);
+    let emoji_hop = if bubble.beat_age_secs < 0.24 {
+        -2.2 * (std::f32::consts::PI * beat_t).sin()
+    } else {
+        0.0
+    };
+    let center_y = (border_pad + pill_h * 0.5) * scale;
+    let mut pen_x = border_pad + pad_x;
+
+    if let Some((ew, eh, ergba)) = color_emoji {
+        let oy = (center_y + emoji_hop * scale - eh as f32 * 0.5).round() as i64;
+        canvas.blit_premul_alpha((pen_x * scale).round() as i64, oy, ew, eh, &ergba, 1.0);
+    } else {
+        let rgb = emoji_tint(bubble.emoji);
+        canvas.draw_text_centered(
+            font,
+            &emoji_text,
+            pen_x * scale,
+            center_y + emoji_hop * scale,
+            emoji_px,
+            [rgb[0], rgb[1], rgb[2], 0.98],
+        );
+    }
+    pen_x += emoji_w + 3.5;
+
+    canvas.draw_text_centered(
+        font,
+        &nick_text,
+        pen_x * scale,
+        center_y,
+        text_px,
+        [1.0, 1.0, 1.0, 0.96],
+    );
+    pen_x += nick_w;
+
+    if has_badge {
+        pen_x += 4.5;
+        let pulse = bubble.beat_age_secs < 0.22;
+        let bh = badge_h * scale;
+        let badge_rect = HudRect::new(pen_x * scale, center_y - bh * 0.5, badge_w * scale, bh);
+        let badge_fill = if pulse {
+            [1.0, 0.64, 0.20, 0.99]
+        } else {
+            [1.0, 0.46, 0.18, 0.96]
+        };
+        canvas.fill_rounded_rect(badge_rect, bh * 0.5, badge_fill);
+        canvas.draw_text_centered(
+            font,
+            &badge_text,
+            badge_rect.x + (badge_rect.width - badge_text_w * scale) * 0.5,
+            center_y,
+            badge_px,
+            [1.0, 1.0, 1.0, 0.99],
+        );
+    }
+
+    let logical_rect = HudRect::new(x, y, pill_w, pill_h);
+    let device_target = HudRect::new(x * scale, y * scale, pill_w * scale, pill_h * scale);
+    let part = RenderedPart {
+        origin_x: (x - border_pad) * scale,
+        origin_y: (y - border_pad) * scale,
+        width: bmp_w,
+        height: bmp_h,
+        pixels: canvas.pixels,
+        targets: vec![HudTarget {
+            plugin: plugin_id.to_owned(),
+            id: "pill_toggle".to_owned(),
+            rect: device_target,
+        }],
+    };
+    (part, logical_rect)
+}
 fn render_pill(
     font: &HudFont,
     viewport: HudViewport,
@@ -590,209 +918,16 @@ fn render_details(
     })
 }
 
-fn render_bubble(
+/// Renders `BongoCat-cnt v1.1.5`'s swaying rising full-color emoji fountain using
+/// exact `bubble-rise` piecewise keyframes (megaphone horn removed per request).
+fn render_fountain(
     font: &HudFont,
     viewport: HudViewport,
-    bubble: &CntHudBubble<'_>,
-    logical_w: f32,
-    _logical_h: f32,
-) -> Option<RenderedPart> {
-    let scale = viewport.scale;
-
-    // 4-phase animation: spring pop-in, beat bounce, steady hold, gentle float fade-out.
-    let alpha_in = (bubble.age_secs / 0.18).clamp(0.0, 1.0);
-    let alpha_out = (bubble.ttl_remaining_secs / 0.45).clamp(0.0, 1.0);
-    let alpha = alpha_in.min(alpha_out);
-    if alpha <= 0.01 {
-        return None;
-    }
-
-    let pop_y = if bubble.age_secs < 0.28 {
-        let t = bubble.age_secs / 0.28;
-        if t < 0.6 {
-            let p = t / 0.6;
-            10.0 * (1.0 - p) - 3.0 * p
-        } else {
-            let p = (t - 0.6) / 0.4;
-            -3.0 * (1.0 - p)
-        }
-    } else {
-        0.0
-    };
-    let beat_t = (bubble.beat_age_secs / 0.26).clamp(0.0, 1.0);
-    let beat_hop = if bubble.beat_age_secs < 0.26 {
-        -5.0 * (std::f32::consts::PI * beat_t).sin()
-    } else {
-        0.0
-    };
-    let fade_float = if bubble.ttl_remaining_secs < 0.45 {
-        -8.0 * (1.0 - alpha_out)
-    } else {
-        0.0
-    };
-    let y_offset = pop_y + beat_hop + fade_float;
-
-    let color_emoji = color_emoji_bitmap(bubble.emoji, 15.5 * scale);
-    let emoji_text = sanitize_bubble_emoji(bubble.emoji, font);
-    let nick_text = truncate_chars(bubble.nickname, 12);
-    let emoji_px = BUBBLE_EMOJI_SIZE * scale;
-    let text_px = BUBBLE_TEXT_SIZE * scale;
-    let badge_px = BUBBLE_BADGE_SIZE * scale;
-
-    let emoji_w = if let Some((ew, _, _)) = &color_emoji {
-        *ew as f32 / scale
-    } else {
-        font.measure_text(&emoji_text, emoji_px) / scale
-    };
-    let nick_w = font.measure_text(&nick_text, text_px) / scale;
-    let has_badge = bubble.combo >= 2;
-    let badge_text = if has_badge {
-        format!("×{}", bubble.combo)
-    } else {
-        String::new()
-    };
-    let badge_text_w = if has_badge {
-        font.measure_text(&badge_text, badge_px) / scale
-    } else {
-        0.0
-    };
-    let badge_w = if has_badge { badge_text_w + 10.0 } else { 0.0 };
-    let badge_h = 15.0;
-
-    let pad_x = 10.0;
-    let bubble_h = 25.0;
-    let tail_h = 6.0;
-    let tail_half_w = 5.5;
-    let inner_w = emoji_w + 4.0 + nick_w + if has_badge { 5.0 + badge_w } else { 0.0 };
-    let bubble_w = (inner_w + pad_x * 2.0)
-        .max(60.0)
-        .min((logical_w - 20.0).max(60.0));
-
-    let sparkle_pad = 10.0;
-    let shadow_pad = 4.0;
-    let canvas_w_log = bubble_w + sparkle_pad * 2.0;
-    let canvas_h_log = bubble_h + tail_h + sparkle_pad + shadow_pad;
-
-    let bmp_w = (canvas_w_log * scale).ceil().max(1.0) as u32;
-    let bmp_h = (canvas_h_log * scale).ceil().max(1.0) as u32;
-    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
-
-    let bx = sparkle_pad * scale;
-    let by = sparkle_pad * scale;
-    let bw = bubble_w * scale;
-    let bh = bubble_h * scale;
-    let radius = bh * 0.5;
-    let cx = bx + bw * 0.5;
-    let bubble_rect = HudRect::new(bx, by, bw, bh);
-
-    // 2.0.0-style compact dark frosted pill at top-center (crisp over both light & dark walls).
-    let shadow_rect = HudRect::new(bx, by + 1.4 * scale, bw, bh);
-    canvas.fill_rounded_rect(shadow_rect, radius, [0.0, 0.0, 0.0, 0.22 * alpha]);
-
-    let fill = [0.08, 0.08, 0.10, 0.78 * alpha];
-    let border = [1.0, 1.0, 1.0, 0.16 * alpha];
-    canvas.fill_rounded_rect(bubble_rect, radius, fill);
-    canvas.stroke_rounded_rect(bubble_rect, radius, border, (1.0 * scale).max(1.0));
-
-    // Content: full-color emoji, crisp white nickname, and QQ-style combo badge.
-    let center_y = by + bh * 0.5;
-    let mut pen_x = sparkle_pad + pad_x;
-    if let Some((ew, eh, ergba)) = color_emoji {
-        let oy = (center_y - eh as f32 * 0.5).round() as i64;
-        canvas.blit_premul_alpha((pen_x * scale).round() as i64, oy, ew, eh, &ergba, alpha);
-    } else {
-        let emoji_rgb = emoji_tint(bubble.emoji);
-        canvas.draw_text_centered(
-            font,
-            &emoji_text,
-            pen_x * scale,
-            center_y,
-            emoji_px,
-            [emoji_rgb[0], emoji_rgb[1], emoji_rgb[2], 0.98 * alpha],
-        );
-    }
-    pen_x += emoji_w + 4.0;
-    canvas.draw_text_centered(
-        font,
-        &nick_text,
-        pen_x * scale,
-        center_y,
-        text_px,
-        [1.0, 1.0, 1.0, 0.94 * alpha],
-    );
-    pen_x += nick_w;
-
-    if has_badge {
-        pen_x += 5.0;
-        let pulse = bubble.beat_age_secs < 0.22;
-        let badge_rect = HudRect::new(
-            pen_x * scale,
-            center_y - (badge_h * 0.5) * scale,
-            badge_w * scale,
-            badge_h * scale,
-        );
-        let badge_fill = if pulse {
-            [1.0, 0.62, 0.18, 0.98 * alpha]
-        } else {
-            [1.0, 0.46, 0.18, 0.96 * alpha]
-        };
-        canvas.fill_rounded_rect(badge_rect, badge_rect.height * 0.5, badge_fill);
-        canvas.draw_text_centered(
-            font,
-            &badge_text,
-            badge_rect.x + (badge_rect.width - badge_text_w * scale) * 0.5,
-            center_y,
-            badge_px,
-            [1.0, 1.0, 1.0, 0.99 * alpha],
-        );
-
-        // 3 playful sparkle dots bursting upward on each combo beat!
-        if bubble.beat_age_secs < 0.28 {
-            let p = (bubble.beat_age_secs / 0.28).clamp(0.0, 1.0);
-            let sp_alpha = (1.0 - p) * alpha;
-            let anchor_x = badge_rect.x + badge_rect.width * 0.5;
-            let anchor_y = badge_rect.y;
-            let dots = [
-                (-9.0, -7.0, 2.0, [1.0, 0.42, 0.62, sp_alpha]),
-                (0.0, -10.0, 2.2, [1.0, 0.85, 0.24, sp_alpha]),
-                (9.0, -6.5, 1.8, [0.42, 0.77, 0.96, sp_alpha]),
-            ];
-            for (dx, dy, r, color) in dots {
-                canvas.fill_circle(
-                    anchor_x + dx * p * scale,
-                    anchor_y + dy * p * scale,
-                    r * scale * (1.0 - 0.35 * p),
-                    color,
-                );
-            }
-        }
-    }
-
-    let origin_x_log = ((logical_w - canvas_w_log) * 0.5).max(0.0);
-    let origin_y_log = (12.0 - sparkle_pad + y_offset).max(0.0);
-
-    let _ = (tail_h, tail_half_w, cx);
-    Some(RenderedPart {
-        origin_x: origin_x_log * scale,
-        origin_y: origin_y_log * scale,
-        width: bmp_w,
-        height: bmp_h,
-        pixels: canvas.pixels,
-        targets: Vec::new(),
-    })
-}
-
-/// Renders `BongoCat-cnt v1.1.5`'s signature megaphone horn (`📢`) and swaying
-/// rising full-color emoji fountain using exact `bubble-rise` piecewise keyframes.
-fn render_fountain_and_horn(
-    font: &HudFont,
-    viewport: HudViewport,
-    horn: Option<&HornView>,
     floating: &[FloatingEmojiView<'_>],
     logical_w: f32,
     logical_h: f32,
 ) -> Option<RenderedPart> {
-    if horn.is_none() && floating.is_empty() {
+    if floating.is_empty() {
         return None;
     }
     let scale = viewport.scale;
@@ -800,7 +935,6 @@ fn render_fountain_and_horn(
     let glyph_h = base_font * 1.1;
     let anchor_bottom = (logical_h * 0.42).clamp(36.0, 58.0);
     let rise = (logical_h - anchor_bottom - glyph_h - 8.0).max(40.0);
-    let horn_size = (base_font * 0.78).round().max(14.0);
     let max_sway = 12.0_f32;
     let edge_pad = 4.0_f32;
     let base_cx = (base_font * 0.62 + max_sway + edge_pad).min((logical_w * 0.42).max(28.0));
@@ -812,42 +946,6 @@ fn render_fountain_and_horn(
     let bmp_h = viewport.height;
     let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
     let pad_px = 2.0 * scale;
-
-    if let Some(h) = horn {
-        let a_in = (h.age_secs / 0.20).clamp(0.0, 1.0);
-        let a_out = (h.ttl_remaining_secs / 0.30).clamp(0.0, 1.0);
-        let alpha = a_in.min(a_out);
-        if alpha > 0.01 {
-            let pop_scale = 0.4 + 0.6 * a_in;
-            let draw_px = (horn_size * pop_scale * scale).max(8.0);
-            let horn_cx = base_cx.max(horn_size * 0.60 + edge_pad) * scale;
-            let horn_cy = (logical_h - anchor_bottom + 6.0) * scale;
-            if let Some((ew, eh, ergba)) = color_emoji_bitmap("📢", draw_px) {
-                let max_ox = (bmp_w as f32 - ew as f32 - pad_px).max(pad_px);
-                let ox = (horn_cx - ew as f32 * 0.5).clamp(pad_px, max_ox);
-                canvas.blit_premul_alpha(
-                    ox.round() as i64,
-                    (horn_cy - eh as f32 * 0.5).round() as i64,
-                    ew,
-                    eh,
-                    &ergba,
-                    alpha,
-                );
-            } else {
-                let lw = font.measure_text("!", draw_px);
-                let max_ox = (bmp_w as f32 - lw - pad_px).max(pad_px);
-                let ox = (horn_cx - lw * 0.5).clamp(pad_px, max_ox);
-                canvas.draw_text_centered(
-                    font,
-                    "!",
-                    ox,
-                    horn_cy,
-                    draw_px,
-                    [1.0, 0.78, 0.26, alpha],
-                );
-            }
-        }
-    }
 
     for item in floating {
         let t = (item.age_secs / 2.8).clamp(0.0, 1.0);

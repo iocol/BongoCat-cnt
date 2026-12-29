@@ -152,6 +152,46 @@ impl SettingsView {
                 }
             });
         }
+        let scale_target = self
+            .overlay_scale_debouncer
+            .pending_value()
+            .copied()
+            .unwrap_or(snapshot.overlay.scale_percent) as f32;
+        self.overlay_scale_slider.update(cx, |slider, cx| {
+            slider.set_value(scale_target, window, cx);
+        });
+        let opacity_target = self
+            .overlay_opacity_debouncer
+            .pending_value()
+            .copied()
+            .unwrap_or(snapshot.overlay.opacity_percent) as f32;
+        self.overlay_opacity_slider.update(cx, |slider, cx| {
+            slider.set_value(opacity_target, window, cx);
+        });
+        let radius_target = self
+            .overlay_corner_radius_debouncer
+            .pending_value()
+            .copied()
+            .unwrap_or(snapshot.overlay.corner_radius_percent) as f32;
+        self.overlay_corner_radius_slider.update(cx, |slider, cx| {
+            slider.set_value(radius_target, window, cx);
+        });
+        let dead_zone_target = self
+            .gamepad_dead_zone_debouncer
+            .pending_value()
+            .copied()
+            .unwrap_or(snapshot.gamepad_axis_settings);
+        self.gamepad_stick_dead_zone_slider.update(cx, |slider, cx| {
+            slider.set_value(dead_zone_target.stick_dead_zone_percent as f32, window, cx);
+        });
+        self.gamepad_trigger_dead_zone_slider
+            .update(cx, |slider, cx| {
+                slider.set_value(
+                    dead_zone_target.trigger_dead_zone_percent as f32,
+                    window,
+                    cx,
+                );
+            });
         self.syncing_component_inputs = false;
     }
 
@@ -342,6 +382,116 @@ impl SettingsView {
             )
             .detach();
         }
+        let overlay_scale_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(25.0)
+                .max(400.0)
+                .step(1.0)
+                .default_value(100.0)
+        });
+        let overlay_opacity_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(1.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(100.0)
+        });
+        let overlay_corner_radius_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(0.0)
+                .max(50.0)
+                .step(1.0)
+                .default_value(0.0)
+        });
+        let gamepad_stick_dead_zone_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(0.0)
+                .max(99.0)
+                .step(1.0)
+                .default_value(15.0)
+        });
+        let gamepad_trigger_dead_zone_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(0.0)
+                .max(99.0)
+                .step(1.0)
+                .default_value(0.0)
+        });
+        let wire_slider =
+            |cx: &mut Context<Self>,
+             window: &mut Window,
+             slider: &Entity<gpui_kit::component::slider::SliderState>,
+             detents: &'static [f32],
+             radius: f32,
+             apply: fn(&mut SettingsView, f64, &mut Context<SettingsView>)| {
+                cx.subscribe_in(
+                    slider,
+                    window,
+                    move |view,
+                          slider_entity,
+                          event: &gpui_kit::component::slider::SliderEvent,
+                          window,
+                          cx| {
+                        if view.syncing_component_inputs {
+                            return;
+                        }
+                        let gpui_kit::component::slider::SliderEvent::Change(val) = event else {
+                            return;
+                        };
+                        let raw = val.start();
+                        let snapped = super::render::snap_slider_detent(raw, detents, radius);
+                        if (snapped - raw).abs() > 0.01 {
+                            view.syncing_component_inputs = true;
+                            slider_entity.update(cx, |state, cx| {
+                                state.set_value(snapped, window, cx);
+                            });
+                            view.syncing_component_inputs = false;
+                        }
+                        apply(view, f64::from(snapped), cx);
+                    },
+                )
+                .detach();
+            };
+        wire_slider(
+            cx,
+            window,
+            &overlay_scale_slider,
+            &[25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 400.0],
+            4.0,
+            SettingsView::set_overlay_scale_value,
+        );
+        wire_slider(
+            cx,
+            window,
+            &overlay_opacity_slider,
+            &[25.0, 50.0, 75.0, 100.0],
+            3.0,
+            SettingsView::set_overlay_opacity_value,
+        );
+        wire_slider(
+            cx,
+            window,
+            &overlay_corner_radius_slider,
+            &[0.0, 10.0, 25.0, 50.0],
+            2.0,
+            SettingsView::set_overlay_corner_radius_value,
+        );
+        wire_slider(
+            cx,
+            window,
+            &gamepad_stick_dead_zone_slider,
+            &[0.0, 10.0, 20.0, 25.0, 50.0],
+            2.0,
+            |view, val, cx| view.set_gamepad_dead_zone_value(true, val, cx),
+        );
+        wire_slider(
+            cx,
+            window,
+            &gamepad_trigger_dead_zone_slider,
+            &[0.0, 10.0, 20.0, 25.0, 50.0],
+            2.0,
+            |view, val, cx| view.set_gamepad_dead_zone_value(false, val, cx),
+        );
         Self {
             #[cfg(target_os = "windows")]
             window_background_color,
@@ -411,6 +561,11 @@ impl SettingsView {
             random_behavior_mode_select,
             gamepad_connected_model_select,
             gamepad_disconnected_model_select,
+            overlay_scale_slider,
+            overlay_opacity_slider,
+            overlay_corner_radius_slider,
+            gamepad_stick_dead_zone_slider,
+            gamepad_trigger_dead_zone_slider,
             request_quit,
             request_update,
             overlay_focus: cx.focus_handle().tab_index(10).tab_stop(true),

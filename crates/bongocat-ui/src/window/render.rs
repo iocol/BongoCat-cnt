@@ -1,5 +1,149 @@
 use super::*;
-use gpui_kit::{FileDropEvent, canvas};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::input::{InputEvent, NumberInput};
+use gpui_kit::component::slider::Slider;
+use gpui_kit::{FileDropEvent, Subscription, canvas, relative};
+
+struct SliderNumberState {
+    input: Entity<InputState>,
+    last_synced: f64,
+    _subscription: Subscription,
+}
+
+pub(super) fn snap_slider_detent(raw: f32, detents: &[f32], radius: f32) -> f32 {
+    let rounded = raw.round();
+    for &detent in detents {
+        if (rounded - detent).abs() <= radius {
+            return detent;
+        }
+    }
+    rounded
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_setting_row(
+    label_key: &'static str,
+    language: SettingsLanguage,
+    view_entity: &Entity<SettingsView>,
+    slider: &Entity<gpui_kit::component::slider::SliderState>,
+    min: f32,
+    max: f32,
+    detents: &'static [f32],
+    disabled: bool,
+    apply: fn(&mut SettingsView, f64, &mut Context<SettingsView>),
+) -> SettingItem {
+    let view_entity = view_entity.clone();
+    let slider = slider.clone();
+    let span = (max - min).max(1.0);
+    SettingItem::new(
+        bongocat_i18n::text(language.catalog_locale(), label_key),
+        SettingField::element(move |options: &RenderOptions, window: &mut Window, app: &mut App| {
+            let is_disabled = disabled || options.is_disabled();
+            let slider_val = f64::from(slider.read(app).value().start().round());
+            let tokens = Tokens::from_theme(app);
+
+            let num_state = window.use_keyed_state(
+                SharedString::from(format!("slider-num-{label_key}")),
+                app,
+                |window, cx| {
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .default_value((slider_val as i32).to_string())
+                            .step(1.0)
+                            .min(f64::from(min))
+                            .max(f64::from(max))
+                    });
+                    let sub_slider = slider.clone();
+                    let sub_view = view_entity.clone();
+                    let sub = cx.subscribe_in(
+                        &input,
+                        window,
+                        move |state: &mut SliderNumberState, input, event: &InputEvent, window, cx| {
+                            if !matches!(event, InputEvent::Change) {
+                                return;
+                            }
+                            let text = input.read(cx).value();
+                            let Ok(parsed) = text.parse::<f64>() else {
+                                return;
+                            };
+                            let clamped = parsed.clamp(f64::from(min), f64::from(max));
+                            if (clamped - state.last_synced).abs() < 0.001 {
+                                return;
+                            }
+                            state.last_synced = clamped;
+                            // Sync the paired slider without triggering magnetic detent re-snapping,
+                            // so typing or clicking +/- gives exact 1-step precision even near detents.
+                            sub_view.update(cx, |view, cx| {
+                                view.syncing_component_inputs = true;
+                                sub_slider.update(cx, |s, cx| {
+                                    s.set_value(clamped as f32, window, cx);
+                                });
+                                view.syncing_component_inputs = false;
+                                apply(view, clamped, cx);
+                            });
+                        },
+                    );
+                    SliderNumberState {
+                        input,
+                        last_synced: slider_val,
+                        _subscription: sub,
+                    }
+                },
+            );
+
+            num_state.update(app, |state, cx| {
+                if (state.last_synced - slider_val).abs() > 0.001 {
+                    state.last_synced = slider_val;
+                    state.input.update(cx, |input, cx| {
+                        input.set_value(
+                            SharedString::from((slider_val as i32).to_string()),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            });
+
+            let mut ticks = div().relative().w_full().h(px(6.0));
+            for &detent in detents {
+                let frac = ((detent - min) / span).clamp(0.0, 1.0);
+                ticks = ticks.child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(relative(frac))
+                        .w(px(3.0))
+                        .h(px(3.0))
+                        .ml(px(-1.5))
+                        .rounded_full()
+                        .bg(tokens.muted.opacity(0.45)),
+                );
+            }
+            div()
+                .w(px(280.0))
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .pt(px(4.0))
+                        .child(Slider::new(&slider).horizontal().disabled(is_disabled))
+                        .child(ticks),
+                )
+                .child(
+                    NumberInput::new(&num_state.read(app).input)
+                        .disabled(is_disabled)
+                        .with_size(options.size())
+                        .w(px(112.0)),
+                )
+                .into_any_element()
+        }),
+    )
+    .disabled(disabled)
+}
 
 fn with_search_keywords<I>(items: I, keywords: &[SharedString]) -> impl Iterator<Item = SettingItem>
 where
@@ -670,95 +814,39 @@ impl Render for SettingsView {
                                 language,
                                 background_color_gate,
                             ),
-                            SettingItem::new(
-                                bongocat_i18n::text(
-                                    language.catalog_locale(),
-                                    "settings.overlay.scale.label",
-                                ),
-                                SettingField::number_input(
-                                    NumberFieldOptions {
-                                        min: 25.0,
-                                        max: 400.0,
-                                        step: 25.0,
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |app| {
-                                            view.read(app).snapshot.as_ref().map_or(100.0, |s| {
-                                                f64::from(s.overlay.scale_percent)
-                                            })
-                                        }
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |value, app| {
-                                            view.update(app, |view, cx| {
-                                                view.set_overlay_scale_value(value, cx)
-                                            });
-                                        }
-                                    },
-                                ),
+                            slider_setting_row(
+                                "settings.overlay.scale.label",
+                                language,
+                                &view_entity,
+                                &self.overlay_scale_slider,
+                                25.0,
+                                400.0,
+                                &[25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 400.0],
+                                false,
+                                SettingsView::set_overlay_scale_value,
                             ),
-                            SettingItem::new(
-                                bongocat_i18n::text(
-                                    language.catalog_locale(),
-                                    "settings.overlay.opacity.label",
-                                ),
-                                SettingField::number_input(
-                                    NumberFieldOptions {
-                                        min: 1.0,
-                                        max: 100.0,
-                                        step: 10.0,
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |app| {
-                                            view.read(app).snapshot.as_ref().map_or(100.0, |s| {
-                                                f64::from(s.overlay.opacity_percent)
-                                            })
-                                        }
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |value, app| {
-                                            view.update(app, |view, cx| {
-                                                view.set_overlay_opacity_value(value, cx)
-                                            });
-                                        }
-                                    },
-                                ),
-                            )
-                            .disabled(pet_controls_disabled),
-                            SettingItem::new(
-                                bongocat_i18n::text(
-                                    language.catalog_locale(),
-                                    "settings.overlay.corner_radius.label",
-                                ),
-                                SettingField::number_input(
-                                    NumberFieldOptions {
-                                        min: 0.0,
-                                        max: 50.0,
-                                        step: 5.0,
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |app| {
-                                            view.read(app).snapshot.as_ref().map_or(0.0, |s| {
-                                                f64::from(s.overlay.corner_radius_percent)
-                                            })
-                                        }
-                                    },
-                                    {
-                                        let view = view_entity.clone();
-                                        move |value, app| {
-                                            view.update(app, |view, cx| {
-                                                view.set_overlay_corner_radius_value(value, cx)
-                                            });
-                                        }
-                                    },
-                                ),
-                            )
-                            .disabled(pet_controls_disabled),
+                            slider_setting_row(
+                                "settings.overlay.opacity.label",
+                                language,
+                                &view_entity,
+                                &self.overlay_opacity_slider,
+                                1.0,
+                                100.0,
+                                &[25.0, 50.0, 75.0, 100.0],
+                                pet_controls_disabled,
+                                SettingsView::set_overlay_opacity_value,
+                            ),
+                            slider_setting_row(
+                                "settings.overlay.corner_radius.label",
+                                language,
+                                &view_entity,
+                                &self.overlay_corner_radius_slider,
+                                0.0,
+                                50.0,
+                                &[0.0, 10.0, 25.0, 50.0],
+                                pet_controls_disabled,
+                                SettingsView::set_overlay_corner_radius_value,
+                            ),
                         ],
                         &model_window_appearance_keywords,
                     )),
@@ -1255,67 +1343,31 @@ impl Render for SettingsView {
                             },
                         ),
                     ),
-                    SettingItem::new(
-                        bongocat_i18n::text(
-                            language.catalog_locale(),
-                            "settings.input_interaction.gamepad.stick_dead_zone.label",
-                        ),
-                        SettingField::number_input(
-                            NumberFieldOptions {
-                                min: 0.0,
-                                max: 99.0,
-                                step: 5.0,
-                            },
-                            {
-                                let view = view_entity.clone();
-                                move |app| {
-                                    view.read(app).snapshot.as_ref().map_or(15.0, |s| {
-                                        f64::from(s.gamepad_axis_settings.stick_dead_zone_percent)
-                                    })
-                                }
-                            },
-                            {
-                                let view = view_entity.clone();
-                                move |value, app| {
-                                    view.update(app, |view, cx| {
-                                        view.set_gamepad_dead_zone_value(true, value, cx)
-                                    });
-                                }
-                            },
-                        ),
+                    slider_setting_row(
+                        "settings.input_interaction.gamepad.stick_dead_zone.label",
+                        language,
+                        &view_entity,
+                        &self.gamepad_stick_dead_zone_slider,
+                        0.0,
+                        99.0,
+                        &[0.0, 10.0, 20.0, 25.0, 50.0],
+                        false,
+                        |view, val, cx| view.set_gamepad_dead_zone_value(true, val, cx),
                     )
                     .description(bongocat_i18n::text(
                         language.catalog_locale(),
                         "settings.input_interaction.gamepad.stick_dead_zone.description",
                     )),
-                    SettingItem::new(
-                        bongocat_i18n::text(
-                            language.catalog_locale(),
-                            "settings.input_interaction.gamepad.trigger_dead_zone.label",
-                        ),
-                        SettingField::number_input(
-                            NumberFieldOptions {
-                                min: 0.0,
-                                max: 99.0,
-                                step: 5.0,
-                            },
-                            {
-                                let view = view_entity.clone();
-                                move |app| {
-                                    view.read(app).snapshot.as_ref().map_or(0.0, |s| {
-                                        f64::from(s.gamepad_axis_settings.trigger_dead_zone_percent)
-                                    })
-                                }
-                            },
-                            {
-                                let view = view_entity.clone();
-                                move |value, app| {
-                                    view.update(app, |view, cx| {
-                                        view.set_gamepad_dead_zone_value(false, value, cx)
-                                    });
-                                }
-                            },
-                        ),
+                    slider_setting_row(
+                        "settings.input_interaction.gamepad.trigger_dead_zone.label",
+                        language,
+                        &view_entity,
+                        &self.gamepad_trigger_dead_zone_slider,
+                        0.0,
+                        99.0,
+                        &[0.0, 10.0, 20.0, 25.0, 50.0],
+                        false,
+                        |view, val, cx| view.set_gamepad_dead_zone_value(false, val, cx),
                     )
                     .description(bongocat_i18n::text(
                         language.catalog_locale(),
@@ -1725,10 +1777,10 @@ impl Render for SettingsView {
         let stats_group = SettingGroup::new().variant(GroupBoxVariant::Normal).item(
             SettingItem::render({
                 let view = view_entity.clone();
-                move |_: &RenderOptions, _window: &mut Window, app: &mut App| {
+                move |_: &RenderOptions, window: &mut Window, app: &mut App| {
                     let page_language = view.read(app).display_language();
                     view.update(app, move |view, cx| {
-                        cnt_stats::content(view, page_language, cx)
+                        cnt_stats::content(view, page_language, window, cx)
                     })
                     .into_any_element()
                 }

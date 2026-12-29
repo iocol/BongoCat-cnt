@@ -85,6 +85,44 @@ impl EmojiStore {
         Ok(snapshot)
     }
 
+    pub fn move_to(&self, from: usize, to: usize) -> Result<Vec<String>, String> {
+        let snapshot = {
+            let mut guard = self.items.lock().map_err(|_| "表情列表锁异常".to_owned())?;
+            if from >= guard.len() || to >= guard.len() || from == to {
+                return Ok(guard.clone());
+            }
+            let item = guard.remove(from);
+            guard.insert(to, item);
+            guard.clone()
+        };
+        save_emojis(&self.path, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    pub fn remove_many(&self, indices: &[usize]) -> Result<Vec<String>, String> {
+        if indices.is_empty() {
+            return Ok(self.list());
+        }
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.reverse();
+        let snapshot = {
+            let mut guard = self.items.lock().map_err(|_| "表情列表锁异常".to_owned())?;
+            for idx in sorted {
+                if idx < guard.len() {
+                    guard.remove(idx);
+                }
+            }
+            if guard.is_empty() {
+                *guard = default_list();
+            }
+            guard.clone()
+        };
+        save_emojis(&self.path, &snapshot)?;
+        Ok(snapshot)
+    }
+
     pub fn reset_default(&self) -> Result<Vec<String>, String> {
         let snapshot = default_list();
         if let Ok(mut guard) = self.items.lock() {

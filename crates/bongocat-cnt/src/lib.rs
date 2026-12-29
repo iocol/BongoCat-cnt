@@ -5,6 +5,7 @@
 //! `ayangweb/BongoCat` files only carry thin, easy-to-rebase seam hooks.
 
 pub mod buddy;
+pub mod emoji_catalog;
 pub mod emojis;
 pub mod events;
 pub mod hud;
@@ -15,6 +16,7 @@ pub use buddy::{
     BuddyConfig, BuddyReaction, BuddyState, BuddyStatus, PeerInfo, RelationshipSnapshot,
     TodayStats,
 };
+pub use emoji_catalog::{EmojiCatalog, EmojiCategory, EmojiEntry, catalog as emoji_catalog, emoji_zh_name};
 pub use emojis::{DEFAULT_EMOJIS, EmojiStore, MAX_EMOJIS};
 pub use events::{CntEvent, CntEventSink, noop_sink};
 pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
