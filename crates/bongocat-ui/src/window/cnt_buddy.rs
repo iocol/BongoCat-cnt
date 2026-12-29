@@ -74,6 +74,14 @@ impl CntBuddyPageState {
                     .collect::<Vec<_>>(),
             ));
             if status_changed {
+                if status.connected
+                    && matches!(
+                        self.notice.as_deref(),
+                        Some("正在连接...") | Some("Connecting...")
+                    )
+                {
+                    self.notice = None;
+                }
                 self.status = Some(status);
                 changed = true;
             }

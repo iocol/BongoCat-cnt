@@ -32,12 +32,23 @@ pub(crate) struct CntHudBubble<'a> {
     pub(crate) ttl_remaining_secs: f32,
 }
 
+pub(crate) const PICKER_EMOJIS: [(&str, [f32; 3]); 7] = [
+    ("🐱", [1.0, 0.72, 0.30]),
+    ("❤", [1.0, 0.30, 0.43]),
+    ("👍", [1.0, 0.76, 0.28]),
+    ("😂", [1.0, 0.85, 0.30]),
+    ("🎉", [1.0, 0.48, 0.78]),
+    ("🤩", [1.0, 0.79, 0.23]),
+    ("🔥", [1.0, 0.42, 0.17]),
+];
+
 pub(crate) struct CntHudScene<'a> {
     pub(crate) summary: &'a StatsSummary,
     pub(crate) peers: &'a [PeerInfo],
     pub(crate) is_gamepad: bool,
     pub(crate) details_open: bool,
     pub(crate) details_page: u8,
+    pub(crate) emoji_bar_peer: Option<&'a str>,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
 }
 
@@ -276,10 +287,8 @@ fn render_details(
     let scale = viewport.scale;
     let font_px = DETAIL_FONT_SIZE * scale;
     let is_buddies = scene.details_page % 2 == 1;
-    let pad_x = 8.0;
-    let pad_y = 6.0;
-    let row_h = 14.5;
-    let btn_h = 17.0;
+    let pad_x = 7.0;
+    let pad_y = 5.0;
 
     let mut online: Vec<&PeerInfo> = scene.peers.iter().filter(|p| p.online).collect();
     online.sort_by(|a, b| {
@@ -288,25 +297,207 @@ fn render_details(
     });
     online.truncate(3);
 
-    let (rows_count, content_w): (usize, f32) = if is_buddies {
-        if online.is_empty() {
-            (1, 108.0)
+    if is_buddies && !online.is_empty() {
+        // Match friend's sleek 2-line medal buddy card + clickable 7-emoji bar directly below!
+        let card_row_h = 31.0;
+        let row_gap = 3.0;
+        let card_w = 132.0_f32.min((logical_w - 8.0).max(96.0));
+        let cards_h = online.len() as f32 * card_row_h + (online.len().saturating_sub(1)) as f32 * row_gap;
+
+        let show_emoji_bar = scene
+            .emoji_bar_peer
+            .is_some_and(|sel| online.iter().any(|p| p.client_id == sel));
+        let emoji_tile = 22.0_f32;
+        let emoji_gap = 3.0_f32;
+        let emoji_pad_x = 5.0_f32;
+        let emoji_pad_y = 4.0_f32;
+        let bar_w = PICKER_EMOJIS.len() as f32 * emoji_tile
+            + (PICKER_EMOJIS.len() - 1) as f32 * emoji_gap
+            + emoji_pad_x * 2.0;
+        let bar_h = emoji_tile + emoji_pad_y * 2.0;
+        let bar_gap = 3.0_f32;
+
+        let total_w = if show_emoji_bar {
+            card_w.max(bar_w)
         } else {
-            let max_w = online
-                .iter()
-                .map(|p| {
-                    let line = format!(
-                        "{}  {} / {}  {}",
-                        truncate_chars(&p.nickname, 8),
-                        format_number(p.today.key_presses),
-                        format_number(p.today.mouse_clicks),
-                        format_time(p.today.active_sec)
-                    );
-                    font.measure_text(&line, font_px) / scale + 26.0
-                })
-                .fold(138.0_f32, f32::max);
-            (online.len(), max_w.min(logical_w - 16.0))
+            card_w
         }
+        .min((logical_w - 8.0).max(96.0));
+        let total_h = cards_h + if show_emoji_bar { bar_gap + bar_h } else { 0.0 };
+
+        let pos = scene.summary.display.position.as_str();
+        let x = match pos {
+            "top-right" | "bottom-right" => (pill_rect.right() - total_w).max(CORNER_MARGIN),
+            _ => pill_rect
+                .x
+                .min((logical_w - total_w - CORNER_MARGIN).max(CORNER_MARGIN)),
+        };
+        let y = match pos {
+            "top-left" | "top-right" => {
+                (pill_rect.bottom() + 4.0).min((logical_h - total_h - 4.0).max(4.0))
+            }
+            _ => (pill_rect.y - total_h - 4.0).max(4.0),
+        };
+
+        let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
+        let bmp_h = (total_h * scale).ceil().max(1.0) as u32;
+        let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+        let mut targets = Vec::new();
+
+        let medal_colors: [[f32; 4]; 3] = [
+            [0.96, 0.72, 0.19, 0.98], // gold
+            [0.75, 0.78, 0.83, 0.98], // silver
+            [0.80, 0.50, 0.29, 0.98], // bronze
+        ];
+        let gold_text = [0.97, 0.84, 0.38, 0.98];
+        let white_text = [1.0, 1.0, 1.0, 0.93];
+        let muted_icon = [1.0, 1.0, 1.0, 0.82];
+
+        let card_x = match pos {
+            "top-right" | "bottom-right" => total_w - card_w,
+            _ => 0.0,
+        };
+
+        for (idx, peer) in online.iter().enumerate() {
+            let cy_top = idx as f32 * (card_row_h + row_gap);
+            let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
+            let r = HudRect::new(
+                card_x * scale,
+                cy_top * scale,
+                card_w * scale,
+                card_row_h * scale,
+            );
+            canvas.fill_rounded_rect(r, 8.0 * scale, [0.10, 0.11, 0.14, 0.72]);
+            let border_color = if is_selected {
+                [1.0, 0.76, 0.32, 0.65]
+            } else {
+                [1.0, 1.0, 1.0, 0.16]
+            };
+            canvas.stroke_rounded_rect(r, 8.0 * scale, border_color, scale);
+
+            // Line 1: Medal badge + nickname + clock icon + active time
+            let line1_y = (cy_top + 9.5) * scale;
+            let medal_cx = (card_x + 11.5) * scale;
+            canvas.fill_circle(medal_cx, line1_y, 5.2 * scale, medal_colors[idx.min(2)]);
+            let rank = format!("{}", idx + 1);
+            let rw = font.measure_text(&rank, 7.5 * scale);
+            canvas.draw_text_centered(
+                font,
+                &rank,
+                medal_cx - rw * 0.5,
+                line1_y,
+                7.5 * scale,
+                [0.14, 0.12, 0.08, 0.98],
+            );
+
+            let name = truncate_chars(&peer.nickname, 6);
+            canvas.draw_text_centered(
+                font,
+                &name,
+                (card_x + 19.5) * scale,
+                line1_y,
+                9.5 * scale,
+                gold_text,
+            );
+
+            let time_text = format_time(peer.today.active_sec);
+            let tw = font.measure_text(&time_text, 9.0 * scale);
+            let time_x = (card_x + card_w - 7.5) * scale - tw;
+            canvas.draw_text_centered(font, &time_text, time_x, line1_y, 9.0 * scale, white_text);
+            canvas.draw_clock_icon(time_x - 10.5 * scale, line1_y, scale, muted_icon);
+
+            // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks
+            let line2_y = (cy_top + 22.0) * scale;
+            let mut pen_x = card_x + 8.0;
+            canvas.draw_keyboard_icon(pen_x * scale, line2_y, scale * 0.9, muted_icon);
+            pen_x += 12.5;
+            let k_text = format_number(peer.today.key_presses);
+            canvas.draw_text_centered(font, &k_text, pen_x * scale, line2_y, 9.5 * scale, white_text);
+            pen_x += font.measure_text(&k_text, 9.5 * scale) / scale + 8.0;
+            canvas.draw_mouse_icon(pen_x * scale, line2_y, scale * 0.85, muted_icon);
+            pen_x += 8.8;
+            let m_text = format_number(peer.today.mouse_clicks);
+            canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, 9.5 * scale, white_text);
+
+            targets.push(HudTarget {
+                plugin: plugin_id.to_owned(),
+                id: format!("peer_select:{}", peer.client_id),
+                rect: HudRect::new(
+                    (x + card_x) * scale,
+                    (y + cy_top) * scale,
+                    card_w * scale,
+                    card_row_h * scale,
+                ),
+            });
+        }
+
+        if show_emoji_bar {
+            let bar_y = cards_h + bar_gap;
+            let bar_x = match pos {
+                "top-right" | "bottom-right" => (total_w - bar_w).max(0.0),
+                _ => 0.0,
+            };
+            let actual_bar_w = bar_w.min(total_w);
+            let bar_rect = HudRect::new(
+                bar_x * scale,
+                bar_y * scale,
+                actual_bar_w * scale,
+                bar_h * scale,
+            );
+            canvas.fill_rounded_rect(bar_rect, 8.0 * scale, [0.08, 0.10, 0.13, 0.88]);
+            canvas.stroke_rounded_rect(bar_rect, 8.0 * scale, [1.0, 1.0, 1.0, 0.14], scale);
+
+            for (idx, (emoji, rgb)) in PICKER_EMOJIS.iter().enumerate() {
+                let tx = bar_x + emoji_pad_x + idx as f32 * (emoji_tile + emoji_gap);
+                let ty = bar_y + emoji_pad_y;
+                if tx + emoji_tile > bar_x + actual_bar_w {
+                    break;
+                }
+                let trect = HudRect::new(
+                    tx * scale,
+                    ty * scale,
+                    emoji_tile * scale,
+                    emoji_tile * scale,
+                );
+                canvas.fill_rounded_rect(trect, 5.0 * scale, [1.0, 1.0, 1.0, 0.08]);
+                let label = sanitize_bubble_emoji(emoji, font);
+                let ep = 12.5 * scale;
+                let lw = font.measure_text(&label, ep);
+                canvas.draw_text_centered(
+                    font,
+                    &label,
+                    trect.x + (trect.width - lw) * 0.5,
+                    trect.y + trect.height * 0.5,
+                    ep,
+                    [rgb[0], rgb[1], rgb[2], 0.98],
+                );
+                targets.push(HudTarget {
+                    plugin: plugin_id.to_owned(),
+                    id: format!("react_emoji:{idx}"),
+                    rect: HudRect::new(
+                        (x + tx) * scale,
+                        (y + ty) * scale,
+                        emoji_tile * scale,
+                        emoji_tile * scale,
+                    ),
+                });
+            }
+        }
+
+        return Some(RenderedPart {
+            origin_x: x * scale,
+            origin_y: y * scale,
+            width: bmp_w,
+            height: bmp_h,
+            pixels: canvas.pixels,
+            targets,
+        });
+    }
+
+    let row_h = 14.5;
+    let btn_h = 17.0;
+    let (rows_count, content_w): (usize, f32) = if is_buddies {
+        (1, 108.0)
     } else {
         (3, 128.0)
     };
@@ -317,10 +508,14 @@ fn render_details(
     let pos = scene.summary.display.position.as_str();
     let x = match pos {
         "top-right" | "bottom-right" => (pill_rect.right() - card_w).max(CORNER_MARGIN),
-        _ => pill_rect.x.min((logical_w - card_w - CORNER_MARGIN).max(CORNER_MARGIN)),
+        _ => pill_rect
+            .x
+            .min((logical_w - card_w - CORNER_MARGIN).max(CORNER_MARGIN)),
     };
     let y = match pos {
-        "top-left" | "top-right" => (pill_rect.bottom() + 4.0).min((logical_h - card_h - 4.0).max(4.0)),
+        "top-left" | "top-right" => {
+            (pill_rect.bottom() + 4.0).min((logical_h - card_h - 4.0).max(4.0))
+        }
         _ => (pill_rect.y - card_h - 4.0).max(4.0),
     };
 
@@ -334,62 +529,11 @@ fn render_details(
 
     let muted = [1.0, 1.0, 1.0, 0.68];
     let bright = [1.0, 1.0, 1.0, 0.94];
-    let orange = [1.0, 0.65, 0.31, 0.96];
     let mut targets = Vec::new();
 
     if is_buddies {
-        if online.is_empty() {
-            let cy = (pad_y + row_h * 0.5) * scale;
-            canvas.draw_text_centered(font, "暂无在线好友", pad_x * scale, cy, font_px, muted);
-        } else {
-            for (idx, peer) in online.iter().enumerate() {
-                let cy = (pad_y + idx as f32 * row_h + row_h * 0.5) * scale;
-                let name = truncate_chars(&peer.nickname, 8);
-                canvas.draw_text_centered(font, &name, pad_x * scale, cy, font_px, orange);
-                let name_w = font.measure_text(&name, font_px) / scale;
-                let stats = format!(
-                    " {} / {}",
-                    format_number(peer.today.key_presses),
-                    format_number(peer.today.mouse_clicks)
-                );
-                canvas.draw_text_centered(
-                    font,
-                    &stats,
-                    (pad_x + name_w + 2.0) * scale,
-                    cy,
-                    font_px,
-                    muted,
-                );
-
-                // Tiny quick-react button on the right edge of the row.
-                let bw = 20.0;
-                let bh = 12.5;
-                let bx = card_w - pad_x - bw;
-                let by = pad_y + idx as f32 * row_h + (row_h - bh) * 0.5;
-                let brect = HudRect::new(bx * scale, by * scale, bw * scale, bh * scale);
-                canvas.fill_rounded_rect(brect, bh * 0.5 * scale, [1.0, 0.48, 0.18, 0.85]);
-                let label = if font.has_glyph('👍') { "👍" } else { "赞" };
-                let lw = font.measure_text(label, 8.5 * scale);
-                canvas.draw_text_centered(
-                    font,
-                    label,
-                    brect.x + (brect.width - lw) * 0.5,
-                    brect.y + brect.height * 0.5,
-                    8.5 * scale,
-                    [1.0, 1.0, 1.0, 0.98],
-                );
-                targets.push(HudTarget {
-                    plugin: plugin_id.to_owned(),
-                    id: format!("react:{}", peer.client_id),
-                    rect: HudRect::new(
-                        (x + bx) * scale,
-                        (y + by) * scale,
-                        bw * scale,
-                        bh * scale,
-                    ),
-                });
-            }
-        }
+        let cy = (pad_y + row_h * 0.5) * scale;
+        canvas.draw_text_centered(font, "暂无在线好友", pad_x * scale, cy, font_px, muted);
     } else {
         let rows = if scene.is_gamepad {
             [
@@ -587,16 +731,17 @@ fn render_bubble(
         fill,
     );
 
-    // Content: emoji, dark charcoal nickname, and QQ-style combo badge.
+    // Content: emoji (vibrant accent tint), dark charcoal nickname, and QQ-style combo badge.
     let center_y = by + bh * 0.5;
     let mut pen_x = sparkle_pad + pad_x;
+    let emoji_rgb = emoji_tint(bubble.emoji);
     canvas.draw_text_centered(
         font,
         &emoji_text,
         pen_x * scale,
         center_y,
         emoji_px,
-        [0.14, 0.16, 0.22, 0.96 * alpha],
+        [emoji_rgb[0], emoji_rgb[1], emoji_rgb[2], 0.98 * alpha],
     );
     pen_x += emoji_w + 4.0;
     canvas.draw_text_centered(
@@ -656,7 +801,7 @@ fn render_bubble(
     }
 
     let origin_x_log = ((logical_w - canvas_w_log) * 0.5).max(0.0);
-    let origin_y_log = (14.0 - sparkle_pad + y_offset).max(0.0);
+    let origin_y_log = (18.0 - sparkle_pad + y_offset).max(0.0);
 
     Some(RenderedPart {
         origin_x: origin_x_log * scale,
@@ -994,6 +1139,27 @@ impl MiniCanvas {
         self.stroke_rounded_rect(rect, s * 0.5, color, (0.95 * scale).max(1.0));
         self.fill_circle(rect.x + s * 0.5, rect.y + s * 0.5, 1.55 * scale, color);
     }
+
+    /// Crisp `8.5x8.5` mini clock ring + two hands for active time.
+    fn draw_clock_icon(&mut self, x: f32, center_y: f32, scale: f32, color: [f32; 4]) {
+        let s = 8.2 * scale;
+        let rect = HudRect::new(x, center_y - s * 0.5, s, s);
+        self.stroke_rounded_rect(rect, s * 0.5, color, (0.9 * scale).max(1.0));
+        let cx = rect.x + s * 0.5;
+        let cy = rect.y + s * 0.5;
+        let t = (0.9 * scale).max(1.0);
+        self.fill_rounded_rect(HudRect::new(cx - t * 0.5, cy - 2.3 * scale, t, 2.5 * scale), t * 0.5, color);
+        self.fill_rounded_rect(HudRect::new(cx - t * 0.3, cy - t * 0.5, 2.2 * scale, t), t * 0.5, color);
+    }
+}
+
+fn emoji_tint(emoji: &str) -> [f32; 3] {
+    for (candidate, rgb) in PICKER_EMOJIS {
+        if emoji.contains(candidate) {
+            return rgb;
+        }
+    }
+    [0.95, 0.58, 0.18]
 }
 
 fn rounded_coverage(px: f32, py: f32, rect: HudRect, radius: f32) -> f32 {

@@ -22,13 +22,15 @@ use url::Url;
 use crate::paths::CntPaths;
 use crate::stats::StatsState;
 
-const ONLINE_TIMEOUT_SECS: u64 = 15;
+const OFFLINE_RETENTION_SECS: u64 = 1800;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const SOCKET_ACTIVE_POLL_TIMEOUT: Duration = Duration::from_millis(25);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const SERVER_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
 const STATS_PUSH_INTERVAL: Duration = Duration::from_secs(2);
+const STATS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const REACTION_MIN_SEND_INTERVAL: Duration = Duration::from_millis(125);
 const REACTION_COMBO_WINDOW: Duration = Duration::from_millis(2500);
 const MAX_RHYTHM_ENTRIES: usize = 16;
@@ -616,13 +618,7 @@ impl BuddyState {
     }
 
     pub fn get_status(&self) -> Result<BuddyStatus, String> {
-        let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
-        let now = now_secs();
-        for peer in inner.peers.values_mut() {
-            if now.saturating_sub(peer.last_seen_at) > ONLINE_TIMEOUT_SECS {
-                peer.online = false;
-            }
-        }
+        let inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
         Ok(make_status(&inner))
     }
 
@@ -1018,12 +1014,19 @@ fn run_connected_socket(
     let mut last_heartbeat = Instant::now()
         .checked_sub(HEARTBEAT_INTERVAL)
         .unwrap_or_else(Instant::now);
+    let mut last_server_activity = Instant::now();
     let mut last_stats_moment: Option<Instant> = None;
+    let mut last_stats_sent: Option<Instant> = None;
     let mut last_stats: Option<TodayStats> = None;
     let mut last_reaction_sent: Option<Instant> = None;
     let mut active_timeout = false;
 
     while !cancel.load(Ordering::SeqCst) {
+        if last_server_activity.elapsed() > SERVER_ACTIVITY_TIMEOUT {
+            let _ = socket.close(None);
+            return Err("好友服务器心跳超时，正在重连...".into());
+        }
+
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
             socket
                 .send(Message::Text(
@@ -1040,7 +1043,9 @@ fn run_connected_socket(
             let current = stats
                 .today_for_buddy()
                 .map_err(|error| format!("读取好友统计失败: {error}"))?;
-            if last_stats.as_ref() != Some(&current) {
+            let keepalive_due = last_stats_sent
+                .is_none_or(|sent| sent.elapsed() >= STATS_KEEPALIVE_INTERVAL);
+            if last_stats.as_ref() != Some(&current) || keepalive_due {
                 socket
                     .send(Message::Text(
                         serde_json::json!({
@@ -1052,6 +1057,7 @@ fn run_connected_socket(
                     ))
                     .map_err(|error| format!("发送好友统计失败: {error}"))?;
                 last_stats = Some(current);
+                last_stats_sent = Some(Instant::now());
             }
             last_stats_moment = Some(Instant::now());
         }
@@ -1156,17 +1162,24 @@ fn run_connected_socket(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 received_message = true;
+                last_server_activity = Instant::now();
                 handle_server_message(sink, inner, generation, text.as_str());
             }
             Ok(Message::Close(_)) => return Ok(()),
             Ok(Message::Ping(payload)) => {
                 received_message = true;
+                last_server_activity = Instant::now();
                 socket
                     .send(Message::Pong(payload))
                     .map_err(|error| format!("回复好友服务器 Ping 失败: {error}"))?;
             }
+            Ok(Message::Pong(_)) => {
+                received_message = true;
+                last_server_activity = Instant::now();
+            }
             Ok(_) => {
                 received_message = true;
+                last_server_activity = Instant::now();
             }
             Err(tungstenite::Error::Io(error))
                 if matches!(
@@ -1219,8 +1232,12 @@ fn publish_disconnected(
         state.connected = false;
         state.client_id = None;
         state.outbound.clear();
+        let now = now_secs();
         for peer in state.peers.values_mut() {
-            peer.online = false;
+            if peer.online {
+                peer.online = false;
+                peer.last_seen_at = now;
+            }
         }
         Some(make_status(&state))
     });
@@ -1262,9 +1279,7 @@ fn handle_server_message(
                     return None;
                 }
                 let now = now_secs();
-                for peer in state.peers.values_mut() {
-                    peer.online = false;
-                }
+                let mut present_ids = HashSet::new();
                 for entry in entries {
                     let Some(client_id) = entry
                         .get("deviceId")
@@ -1278,16 +1293,13 @@ fn handle_server_message(
                     {
                         continue;
                     }
+                    present_ids.insert(client_id.to_string());
                     let nickname = entry
                         .get("nickname")
                         .and_then(|value| value.as_str())
                         .unwrap_or("anonymous")
                         .to_string();
                     let today = parse_today(entry.get("today"));
-                    let last_seen = entry
-                        .get("lastSeenAt")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(now);
                     let peer = state
                         .peers
                         .entry(client_id.to_string())
@@ -1297,15 +1309,21 @@ fn handle_server_message(
                             online: true,
                             today: today.clone(),
                             first_seen_at: now,
-                            last_seen_at: last_seen,
+                            last_seen_at: now,
                         });
                     peer.nickname = nickname;
                     peer.online = true;
                     peer.today = today;
-                    peer.last_seen_at = last_seen;
+                    peer.last_seen_at = now;
+                }
+                for (client_id, peer) in state.peers.iter_mut() {
+                    if !present_ids.contains(client_id) && peer.online {
+                        peer.online = false;
+                        peer.last_seen_at = now;
+                    }
                 }
                 state.peers.retain(|_, peer| {
-                    now.saturating_sub(peer.last_seen_at) <= ONLINE_TIMEOUT_SECS * 20
+                    peer.online || now.saturating_sub(peer.last_seen_at) <= OFFLINE_RETENTION_SECS
                 });
                 Some(make_status(&state))
             });
@@ -1976,6 +1994,60 @@ mod tests {
         let _ = tx_done.send(());
         buddy.shutdown();
         let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_stays_online_without_stats_updates_until_removed_from_peers_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "bongo-buddy-presence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = CntPaths {
+            data_dir: dir.clone(),
+            stats_db: dir.join("stats.sqlite3"),
+            stats_backup_dir: dir.join("backup"),
+            legacy_store_dir: dir.join("legacy"),
+            legacy_stats_json: dir.join("legacy").join("stats.json"),
+        };
+        let sink = crate::events::noop_sink();
+        let stats = StatsState::initialize(&paths, sink.clone()).unwrap();
+        let buddy = BuddyState::initialize(&paths, stats, sink.clone()).unwrap();
+
+        let join_msg = serde_json::json!({
+            "type": "peers_update",
+            "peers": [{
+                "deviceId": "peer-a-id",
+                "nickname": "PeerA",
+                "today": {"key_presses": 100, "mouse_clicks": 50, "active_sec": 300},
+                "lastSeenAt": 1,
+            }]
+        })
+        .to_string();
+        handle_server_message(&sink, &buddy.inner, 0, &join_msg);
+
+        // Simulate > 15s of idle time (and even clock skew): peer MUST stay online.
+        if let Ok(mut inner) = buddy.inner.lock() {
+            inner.peers.get_mut("peer-a-id").unwrap().last_seen_at = now_secs().saturating_sub(120);
+        }
+        let status = buddy.get_status().unwrap();
+        assert_eq!(status.peers.len(), 1);
+        assert!(status.peers[0].online);
+
+        // Only an authoritative peers_update omitting the peer marks it offline.
+        let leave_msg = serde_json::json!({
+            "type": "peers_update",
+            "peers": []
+        })
+        .to_string();
+        handle_server_message(&sink, &buddy.inner, 0, &leave_msg);
+        let status_after = buddy.get_status().unwrap();
+        assert_eq!(status_after.peers.len(), 1);
+        assert!(!status_after.peers[0].online);
+        assert!(now_secs().saturating_sub(status_after.peers[0].last_seen_at) <= 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

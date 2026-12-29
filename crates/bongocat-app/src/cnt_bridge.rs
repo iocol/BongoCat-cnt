@@ -24,7 +24,7 @@ use bongocat_plugin_hud::{
 };
 use bongocat_runtime::RuntimeClient;
 
-use crate::cnt_hud::{CntHudBubble, CntHudScene, render_cnt_hud};
+use crate::cnt_hud::{CntHudBubble, CntHudScene, PICKER_EMOJIS, render_cnt_hud};
 
 pub(crate) const CNT_PLUGIN_ID: &str = "com.bongocat.cnt";
 const REACTION_TOAST_DURATION: Duration = Duration::from_secs(8);
@@ -58,6 +58,7 @@ struct CntLiveState {
     last_pulse_active: bool,
     details_open: bool,
     details_page: u8,
+    emoji_bar_peer: Option<String>,
     is_gamepad_mode: bool,
     dirty: bool,
     last_keyboard_activity: u64,
@@ -80,6 +81,7 @@ impl Default for CntLiveState {
             last_pulse_active: false,
             details_open: false,
             details_page: 0,
+            emoji_bar_peer: None,
             is_gamepad_mode: false,
             dirty: true,
             last_keyboard_activity: 0,
@@ -326,7 +328,21 @@ impl CntBridge {
                 if let Ok(mut state) = self.live.lock() {
                     match interaction.id.as_str() {
                         "pill_toggle" => {
-                            state.details_open = !state.details_open;
+                            let online_exists = state.peers.iter().any(|p| p.online);
+                            if !state.details_open {
+                                state.details_open = true;
+                                if online_exists {
+                                    state.details_page = 1;
+                                    state.emoji_bar_peer = state
+                                        .peers
+                                        .iter()
+                                        .find(|p| p.online)
+                                        .map(|p| p.client_id.clone());
+                                }
+                            } else {
+                                state.details_open = false;
+                                state.emoji_bar_peer = None;
+                            }
                             state.dirty = true;
                         }
                         "page_next" => {
@@ -335,7 +351,66 @@ impl CntBridge {
                         }
                         "details_close" => {
                             state.details_open = false;
+                            state.emoji_bar_peer = None;
                             state.dirty = true;
+                        }
+                        id if id.starts_with("peer_select:") => {
+                            let peer_id = id["peer_select:".len()..].to_owned();
+                            if state.emoji_bar_peer.as_deref() == Some(peer_id.as_str()) {
+                                state.emoji_bar_peer = None;
+                            } else {
+                                state.emoji_bar_peer = Some(peer_id);
+                            }
+                            state.dirty = true;
+                        }
+                        id if id.starts_with("react_emoji:") => {
+                            let idx: Option<usize> = id["react_emoji:".len()..].parse().ok();
+                            let target_id = state
+                                .emoji_bar_peer
+                                .clone()
+                                .or_else(|| state.peers.iter().find(|p| p.online).map(|p| p.client_id.clone()));
+                            if let (Some(idx), Some(target_id)) = (idx, target_id)
+                                && let Some((emoji, _)) = PICKER_EMOJIS.get(idx)
+                            {
+                                let peer_name = state
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.client_id == target_id)
+                                    .map(|p| p.nickname.clone())
+                                    .unwrap_or_else(|| "好友".to_owned());
+                                match self
+                                    .service
+                                    .buddy
+                                    .send_reaction(target_id, (*emoji).to_owned())
+                                {
+                                    Ok(combo) => {
+                                        let now = Instant::now();
+                                        let started_at = state
+                                            .active_reaction
+                                            .as_ref()
+                                            .filter(|r| {
+                                                r.from_client_id == "self" && r.emoji == *emoji
+                                            })
+                                            .map(|r| r.started_at)
+                                            .unwrap_or(now);
+                                        state.active_reaction = Some(ActiveReaction {
+                                            from_client_id: "self".to_owned(),
+                                            from_nickname: format!("已发给 {peer_name}"),
+                                            emoji: (*emoji).to_owned(),
+                                            combo,
+                                            started_at,
+                                            last_beat_at: now,
+                                            beat_pulse_until: now + REACTION_PULSE_DURATION,
+                                            expires_at: now + Duration::from_secs(3),
+                                        });
+                                        state.dirty = true;
+                                    }
+                                    Err(error) => {
+                                        state.last_error = Some(error);
+                                        state.dirty = true;
+                                    }
+                                }
+                            }
                         }
                         id if id.starts_with("react:") => {
                             let target_id = id["react:".len()..].to_owned();
@@ -475,6 +550,7 @@ impl CntBridge {
                     active_reaction,
                     state.details_open,
                     state.details_page,
+                    state.emoji_bar_peer.clone(),
                     state.is_gamepad_mode,
                 ),
                 expired_transition,
@@ -486,7 +562,15 @@ impl CntBridge {
             return;
         }
 
-        let (summary, peers, active_reaction, details_open, details_page, is_gamepad) = snapshot;
+        let (
+            summary,
+            peers,
+            active_reaction,
+            details_open,
+            details_page,
+            emoji_bar_peer,
+            is_gamepad,
+        ) = snapshot;
         let Some(summary) = summary else {
             return;
         };
@@ -513,6 +597,7 @@ impl CntBridge {
                 is_gamepad,
                 details_open,
                 details_page,
+                emoji_bar_peer: emoji_bar_peer.as_deref(),
                 bubble,
             };
             render_cnt_hud(font, viewport, CNT_PLUGIN_ID, &scene)
