@@ -85,7 +85,9 @@ pub use macos::{
 #[cfg(target_os = "windows")]
 mod gdi_font;
 #[cfg(target_os = "windows")]
-pub use gdi_font::{GdiFont, GdiGlyphMetrics, GdiLineMetrics, trim_process_working_set};
+pub use gdi_font::{
+    GdiFont, GdiGlyphMetrics, GdiLineMetrics, rasterize_color_emoji, trim_process_working_set,
+};
 #[cfg(target_os = "windows")]
 mod gilrs_gamepad;
 #[cfg(target_os = "windows")]

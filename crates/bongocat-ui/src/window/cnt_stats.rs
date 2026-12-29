@@ -14,15 +14,39 @@ use bongocat_cnt::{
 };
 use gpui_kit::component::Sizable;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CntStatsSnapshot {
+    pub(crate) summary: Option<StatsSummary>,
+    pub(crate) calendar: Option<CalendarMonthView>,
+    pub(crate) latest_backup: Option<PathBuf>,
+}
+
+impl CntStatsSnapshot {
+    pub(crate) fn fetch(service: &bongocat_cnt::CntService, year: i32, month: u32) -> Self {
+        let summary = service.stats.summary().ok();
+        let calendar = service.calendar_month(year, month).ok();
+        let latest_backup = service
+            .stats
+            .latest_importable_backup(&service.paths.data_dir);
+        Self {
+            summary,
+            calendar,
+            latest_backup,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CntStatsPageState {
     pub(crate) summary: Option<StatsSummary>,
     pub(crate) calendar: Option<CalendarMonthView>,
+    pub(crate) latest_backup: Option<PathBuf>,
     pub(crate) calendar_year: i32,
     pub(crate) calendar_month: u32,
     pub(crate) selected_date: Option<String>,
     pub(crate) confirm_reset: bool,
     pub(crate) confirm_restore: bool,
+    pub(crate) busy: bool,
     pub(crate) notice: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) initialized_date: bool,
@@ -33,11 +57,13 @@ impl Default for CntStatsPageState {
         Self {
             summary: None,
             calendar: None,
+            latest_backup: None,
             calendar_year: 2026,
             calendar_month: 1,
             selected_date: None,
             confirm_reset: false,
             confirm_restore: false,
+            busy: false,
             notice: None,
             last_error: None,
             initialized_date: false,
@@ -74,9 +100,9 @@ impl CntStatsPageState {
         }
     }
 
-    pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: CntStatsSnapshot) -> bool {
         let mut changed = false;
-        if let Ok(summary) = service.stats.summary() {
+        if let Some(summary) = snapshot.summary {
             if !self.initialized_date
                 && let Some((y, m)) = parse_year_month(&summary.today_date)
             {
@@ -91,13 +117,33 @@ impl CntStatsPageState {
                 changed = true;
             }
         }
-        if let Ok(calendar) = service.calendar_month(self.calendar_year, self.calendar_month)
+        if let Some(calendar) = snapshot.calendar
             && self.calendar.as_ref() != Some(&calendar)
         {
             self.calendar = Some(calendar);
             changed = true;
         }
+        if self.latest_backup != snapshot.latest_backup {
+            self.latest_backup = snapshot.latest_backup;
+            changed = true;
+        }
         changed
+    }
+
+    pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+        let mut snapshot =
+            CntStatsSnapshot::fetch(service, self.calendar_year, self.calendar_month);
+        if !self.initialized_date
+            && let Some(summary) = &snapshot.summary
+            && let Some((y, m)) = parse_year_month(&summary.today_date)
+        {
+            self.calendar_year = y;
+            self.calendar_month = m;
+            self.selected_date = Some(summary.today_date.clone());
+            self.initialized_date = true;
+            snapshot.calendar = service.calendar_month(y, m).ok();
+        }
+        self.apply_snapshot(snapshot)
     }
 }
 
@@ -252,9 +298,8 @@ pub(super) fn content(
     let reset_svc = service.clone();
     let confirm_reset = view.cnt_stats.confirm_reset;
     let confirm_restore = view.cnt_stats.confirm_restore;
-    let latest_backup = service
-        .stats
-        .latest_importable_backup(&service.paths.data_dir);
+    let busy = view.cnt_stats.busy;
+    let latest_backup = view.cnt_stats.latest_backup.clone();
 
     let action_buttons = if confirm_reset {
         div()
@@ -265,27 +310,53 @@ pub(super) fn content(
                     .label(if is_zh { "确认清空全部？" } else { "Confirm Clear?" })
                     .small()
                     .danger()
+                    .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.cnt_stats.confirm_reset = false;
-                        if let Err(error) = reset_svc.stats.reset() {
-                            view.cnt_stats.last_error = Some(error);
-                            view.cnt_stats.notice = None;
-                        } else {
-                            view.cnt_stats.last_error = None;
-                            view.cnt_stats.notice = Some(if is_zh {
-                                "已重置全部统计记录".to_owned()
-                            } else {
-                                "All statistics cleared".to_owned()
-                            });
-                            view.cnt_stats.refresh_from(&reset_svc);
+                        if view.cnt_stats.busy {
+                            return;
                         }
+                        view.cnt_stats.confirm_reset = false;
+                        view.cnt_stats.busy = true;
+                        let svc = reset_svc.clone();
+                        let year = view.cnt_stats.calendar_year;
+                        let month = view.cnt_stats.calendar_month;
                         cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    svc.stats.reset()?;
+                                    Ok::<_, String>(CntStatsSnapshot::fetch(&svc, year, month))
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.cnt_stats.busy = false;
+                                match result {
+                                    Ok(snapshot) => {
+                                        view.cnt_stats.last_error = None;
+                                        view.cnt_stats.notice = Some(if is_zh {
+                                            "已重置全部统计记录".to_owned()
+                                        } else {
+                                            "All statistics cleared".to_owned()
+                                        });
+                                        view.cnt_stats.apply_snapshot(snapshot);
+                                    }
+                                    Err(error) => {
+                                        view.cnt_stats.last_error = Some(error);
+                                        view.cnt_stats.notice = None;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })),
             )
             .child(
                 Button::new("cnt-reset-cancel")
                     .label(if is_zh { "取消" } else { "Cancel" })
                     .small()
+                    .disabled(busy)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.cnt_stats.confirm_reset = false;
                         cx.notify();
@@ -311,9 +382,13 @@ pub(super) fn content(
                     })
                     .small()
                     .primary()
+                    .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.cnt_stats.busy {
+                            return;
+                        }
                         view.cnt_stats.confirm_restore = false;
-                        let Some(path) = confirm_path.as_ref() else {
+                        let Some(path) = confirm_path.clone() else {
                             view.cnt_stats.last_error = Some(if is_zh {
                                 "未找到可恢复的备份文件".to_owned()
                             } else {
@@ -322,31 +397,50 @@ pub(super) fn content(
                             cx.notify();
                             return;
                         };
-                        match std::fs::read_to_string(path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|raw| restore_svc.stats.import_json(&raw))
-                        {
-                            Ok(_) => {
-                                view.cnt_stats.last_error = None;
-                                view.cnt_stats.notice = Some(if is_zh {
-                                    format!("已恢复备份：{confirm_filename}")
-                                } else {
-                                    format!("Restored backup: {confirm_filename}")
-                                });
-                                view.cnt_stats.refresh_from(&restore_svc);
-                            }
-                            Err(error) => {
-                                view.cnt_stats.notice = None;
-                                view.cnt_stats.last_error = Some(error);
-                            }
-                        }
+                        view.cnt_stats.busy = true;
+                        let svc = restore_svc.clone();
+                        let filename = confirm_filename.clone();
+                        let year = view.cnt_stats.calendar_year;
+                        let month = view.cnt_stats.calendar_month;
                         cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let raw =
+                                        std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                                    svc.stats.import_json(&raw)?;
+                                    Ok::<_, String>(CntStatsSnapshot::fetch(&svc, year, month))
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.cnt_stats.busy = false;
+                                match result {
+                                    Ok(snapshot) => {
+                                        view.cnt_stats.last_error = None;
+                                        view.cnt_stats.notice = Some(if is_zh {
+                                            format!("已恢复备份：{filename}")
+                                        } else {
+                                            format!("Restored backup: {filename}")
+                                        });
+                                        view.cnt_stats.apply_snapshot(snapshot);
+                                    }
+                                    Err(error) => {
+                                        view.cnt_stats.notice = None;
+                                        view.cnt_stats.last_error = Some(error);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })),
             )
             .child(
                 Button::new("cnt-restore-cancel")
                     .label(if is_zh { "取消" } else { "Cancel" })
                     .small()
+                    .disabled(busy)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.cnt_stats.confirm_restore = false;
                         cx.notify();
@@ -362,44 +456,63 @@ pub(super) fn content(
                 Button::new("cnt-export-json")
                     .label(if is_zh { "导出 JSON" } else { "Export JSON" })
                     .small()
+                    .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        match export_svc.stats.export_json() {
-                            Ok(json) => {
-                                let today_label = export_svc
-                                    .stats
-                                    .summary()
-                                    .map(|s| s.today_date)
-                                    .unwrap_or_else(|_| "stats".to_owned());
-                                let filename = format!("stats-export-{today_label}.json");
-                                let target = export_svc.paths.data_dir.join(&filename);
-                                match std::fs::write(&target, json) {
-                                    Ok(()) => {
+                        if view.cnt_stats.busy {
+                            return;
+                        }
+                        view.cnt_stats.busy = true;
+                        let svc = export_svc.clone();
+                        let year = view.cnt_stats.calendar_year;
+                        let month = view.cnt_stats.calendar_month;
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let json = svc.stats.export_json()?;
+                                    let today_label = svc
+                                        .stats
+                                        .summary()
+                                        .map(|s| s.today_date)
+                                        .unwrap_or_else(|_| "stats".to_owned());
+                                    let filename = format!("stats-export-{today_label}.json");
+                                    let target = svc.paths.data_dir.join(&filename);
+                                    std::fs::write(&target, json).map_err(|e| e.to_string())?;
+                                    Ok::<_, String>((
+                                        filename,
+                                        CntStatsSnapshot::fetch(&svc, year, month),
+                                    ))
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.cnt_stats.busy = false;
+                                match result {
+                                    Ok((filename, snapshot)) => {
                                         view.cnt_stats.last_error = None;
                                         view.cnt_stats.notice = Some(if is_zh {
                                             format!("已导出：{filename}")
                                         } else {
                                             format!("Exported: {filename}")
                                         });
+                                        view.cnt_stats.apply_snapshot(snapshot);
                                     }
                                     Err(error) => {
                                         view.cnt_stats.notice = None;
-                                        view.cnt_stats.last_error = Some(error.to_string());
+                                        view.cnt_stats.last_error = Some(error);
                                     }
                                 }
-                            }
-                            Err(error) => {
-                                view.cnt_stats.notice = None;
-                                view.cnt_stats.last_error = Some(error);
-                            }
-                        }
-                        cx.notify();
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })),
             )
             .child(
                 Button::new("cnt-restore-backup")
                     .label(if is_zh { "从备份恢复" } else { "Restore Backup" })
                     .small()
-                    .disabled(!has_backup)
+                    .disabled(busy || !has_backup)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.cnt_stats.confirm_restore = true;
                         view.cnt_stats.confirm_reset = false;
@@ -410,11 +523,25 @@ pub(super) fn content(
                 Button::new("cnt-open-data-dir")
                     .label(if is_zh { "打开数据目录" } else { "Data Folder" })
                     .small()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Err(error) = bongocat_platform::open_directory(&open_dir_path) {
-                            view.cnt_stats.last_error = Some(error.to_string());
-                        }
-                        cx.notify();
+                    .on_click(cx.listener(move |_view, _, _, cx| {
+                        let path = open_dir_path.clone();
+                        // Run off the GPUI UI thread: on Windows `ShellExecuteW` pumps
+                        // the message queue and would re-enter GPUI's `App` borrow.
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { bongocat_platform::open_directory(&path) })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                if let Err(error) = result {
+                                    view.cnt_stats.last_error = Some(error.to_string());
+                                } else {
+                                    view.cnt_stats.last_error = None;
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })),
             )
             .child(
@@ -422,6 +549,7 @@ pub(super) fn content(
                     .label(if is_zh { "重置全部统计" } else { "Reset All" })
                     .small()
                     .danger()
+                    .disabled(busy)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.cnt_stats.confirm_reset = true;
                         view.cnt_stats.confirm_restore = false;

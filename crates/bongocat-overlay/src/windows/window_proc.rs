@@ -94,7 +94,10 @@ pub(crate) unsafe fn message_client_point(hwnd: HWND, message: u32, lparam: LPAR
         x: i32::from((packed & 0xffff) as u16 as i16),
         y: i32::from(((packed >> 16) & 0xffff) as u16 as i16),
     };
-    if message == WM_NCLBUTTONDOWN {
+    if matches!(
+        message,
+        WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_CONTEXTMENU
+    ) {
         // SAFETY: the HWND is live on its owner thread and the point is a local
         // that stays valid for the call.
         let _ = unsafe { ScreenToClient(hwnd, &mut point) };
@@ -134,6 +137,25 @@ pub(crate) unsafe fn handle_plugin_click(
         Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
     }
+}
+
+unsafe fn plugin_target_at_message(
+    state: &OverlayWindowState,
+    hwnd: HWND,
+    message: u32,
+    lparam: LPARAM,
+) -> Option<OverlayPluginInteraction> {
+    if state.plugin_targets.is_empty() {
+        return None;
+    }
+    if message == WM_CONTEXTMENU && lparam.0 == -1 {
+        return None;
+    }
+    // SAFETY: the caller reached this from a message on the HWND's owner thread.
+    let point = unsafe { message_client_point(hwnd, message, lparam) };
+    state
+        .plugin_targets
+        .interaction_at(point.x as f32, point.y as f32)
 }
 
 pub(crate) unsafe extern "system" fn window_proc(
@@ -247,6 +269,35 @@ pub(crate) unsafe extern "system" fn window_proc(
         if presses_left_button(message)
             // SAFETY: the state and HWND belong to this message's owner thread.
             && unsafe { handle_plugin_click(state, hwnd, message, lparam) }
+        {
+            return LRESULT(0);
+        }
+        // Right-clicking the capsule or any HUD widget never opens the cat's
+        // settings context menu; right-clicking the capsule toggles its menu.
+        if begins_resize_drag(message)
+            && unsafe { plugin_target_at_message(state, hwnd, message, lparam) }.is_some()
+        {
+            state.right_click_on_plugin_target = true;
+            return LRESULT(0);
+        }
+        if ends_resize_drag(message) && state.drag.is_none() {
+            let started_on_target = state.right_click_on_plugin_target;
+            state.right_click_on_plugin_target = false;
+            let target = unsafe { plugin_target_at_message(state, hwnd, message, lparam) };
+            if started_on_target || target.is_some() {
+                if let Some(target) = target
+                    && target.plugin == "com.bongocat.cnt"
+                    && target.id == "pill_toggle"
+                    && let Some(sender) = &state.plugin_interaction_sender
+                {
+                    let _ = sender.try_send(target);
+                }
+                return LRESULT(0);
+            }
+        }
+        if requests_context_menu(message)
+            && (state.right_click_on_plugin_target
+                || unsafe { plugin_target_at_message(state, hwnd, message, lparam) }.is_some())
         {
             return LRESULT(0);
         }
@@ -417,6 +468,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             // that still arrives afterwards is then treated as a plain right
             // click, which is the same outcome as a click without movement.
             state.drag = None;
+            state.right_click_on_plugin_target = false;
         }
         if requests_context_menu(message) {
             if let Some(sender) = &state.context_menu_sender {

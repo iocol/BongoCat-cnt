@@ -38,17 +38,32 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(500)).await;
-                let visible = match this.update(cx, |view, _| !view.window_hidden()) {
-                    Ok(visible) => visible,
+                let state = match this.update(cx, |view, _| {
+                    (
+                        !view.window_hidden(),
+                        view.cnt_stats.calendar_year,
+                        view.cnt_stats.calendar_month,
+                    )
+                }) {
+                    Ok(state) => state,
                     Err(_) => break,
                 };
+                let (visible, year, month) = state;
                 if !visible {
                     continue;
                 }
                 let svc = service.clone();
+                let (stats_snapshot, buddy_snapshot) = executor
+                    .spawn(async move {
+                        (
+                            cnt_stats::CntStatsSnapshot::fetch(&svc, year, month),
+                            cnt_buddy::CntBuddySnapshot::fetch(&svc),
+                        )
+                    })
+                    .await;
                 let updated = this.update(cx, |view, cx| {
-                    let s = view.cnt_stats.refresh_from(&svc);
-                    let b = view.cnt_buddy.refresh_from(&svc);
+                    let s = view.cnt_stats.apply_snapshot(stats_snapshot);
+                    let b = view.cnt_buddy.apply_snapshot(buddy_snapshot);
                     if s || b {
                         cx.notify();
                     }

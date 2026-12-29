@@ -15,7 +15,26 @@ use bongocat_cnt::{
 use gpui_kit::component::Sizable;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PRESET_EMOJIS: [&str; 6] = ["👍", "❤️", "😂", "🔥", "🎉", "🐱"];
+const PRESET_EMOJIS_LIMIT: usize = 12;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CntBuddySnapshot {
+    pub(crate) connecting: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) relationship: RelationshipSnapshot,
+    pub(crate) status: Option<BuddyStatus>,
+}
+
+impl CntBuddySnapshot {
+    pub(crate) fn fetch(service: &bongocat_cnt::CntService) -> Self {
+        Self {
+            connecting: service.buddy.is_connecting(),
+            error: service.buddy.last_error(),
+            relationship: service.buddy.relationship(),
+            status: service.buddy.get_status().ok(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct CntBuddyPageState {
@@ -29,28 +48,26 @@ pub(crate) struct CntBuddyPageState {
     pub(crate) room_secret_input: Option<Entity<InputState>>,
     pub(crate) nickname_input: Option<Entity<InputState>>,
     pub(crate) custom_emoji_input: Option<Entity<InputState>>,
+    pub(crate) palette_emoji_input: Option<Entity<InputState>>,
     pub(crate) invite_device_input: Option<Entity<InputState>>,
 }
 
 impl CntBuddyPageState {
-    pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: CntBuddySnapshot) -> bool {
         let mut changed = false;
-        let next_connecting = service.buddy.is_connecting();
-        if self.connecting != next_connecting {
-            self.connecting = next_connecting;
+        if self.connecting != snapshot.connecting {
+            self.connecting = snapshot.connecting;
             changed = true;
         }
-        let next_error = service.buddy.last_error();
-        if self.error != next_error {
-            self.error = next_error;
+        if self.error != snapshot.error {
+            self.error = snapshot.error;
             changed = true;
         }
-        let next_relationship = service.buddy.relationship();
-        if self.relationship != next_relationship {
-            self.relationship = next_relationship;
+        if self.relationship != snapshot.relationship {
+            self.relationship = snapshot.relationship;
             changed = true;
         }
-        if let Ok(status) = service.buddy.get_status() {
+        if let Some(status) = snapshot.status {
             let status_changed = self.status.as_ref().map(|s| {
                 (
                     s.connected,
@@ -89,6 +106,10 @@ impl CntBuddyPageState {
         changed
     }
 
+    pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+        self.apply_snapshot(CntBuddySnapshot::fetch(service))
+    }
+
     fn ensure_inputs(
         &mut self,
         service: &bongocat_cnt::CntService,
@@ -125,6 +146,9 @@ impl CntBuddyPageState {
             InputState::new(window, cx)
                 .placeholder("自定义表情 (如 🎉)")
                 .default_value("🐱")
+        }));
+        self.palette_emoji_input = Some(cx.new(|cx| {
+            InputState::new(window, cx).placeholder("添加表情 (如 🚀)")
         }));
         self.invite_device_input = Some(cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入对方设备 ID")
@@ -299,16 +323,16 @@ pub(super) fn content(
                                     },
                                     emoji: "🐱".to_owned(),
                                     received_at: now_unix_secs(),
-                                    combo: 3,
-                                    gap_ms: 220,
-                                    rhythm_ms: vec![0, 220, 220],
+                                    combo: 5,
+                                    gap_ms: 200,
+                                    rhythm_ms: vec![0, 180, 180, 300, 180],
                                 },
                             ));
                             view.cnt_buddy.error = None;
                             view.cnt_buddy.notice = Some(if is_zh {
-                                "已在桌宠头顶播放气泡预览（×1 → ×2 → ×3）".to_owned()
+                                "已在桌宠上播放 1.1.5 喇叭 + 5 连发飘升预览".to_owned()
                             } else {
-                                "Playing bubble preview on pet (×1 → ×2 → ×3)".to_owned()
+                                "Playing 1.1.5 horn + 5-beat fountain preview on pet".to_owned()
                             });
                             cx.notify();
                         })),
@@ -683,17 +707,18 @@ pub(super) fn content(
 
             if peer.online && connected {
                 let mut react_row = div().flex().flex_wrap().items_center().gap_1();
-                for emoji in PRESET_EMOJIS {
+                let user_emojis = service.emojis.list();
+                for emoji in user_emojis.into_iter().take(PRESET_EMOJIS_LIMIT) {
                     let react_svc = service.clone();
                     let target_id = peer.client_id.clone();
                     let peer_nick = peer.nickname.clone();
-                    let emoji_owned = emoji.to_owned();
+                    let emoji_owned = emoji;
                     react_row = react_row.child(
                         Button::new(SharedString::from(format!(
-                            "cnt-react-{}-{emoji}",
+                            "cnt-react-{}-{emoji_owned}",
                             peer.client_id
                         )))
-                        .label(emoji)
+                        .label(emoji_owned.clone())
                         .small()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             match react_svc
@@ -1055,6 +1080,146 @@ pub(super) fn content(
         }
     }
 
+    let palette_items = service.emojis.list();
+    let add_emoji_svc = service.clone();
+    let reset_emoji_svc = service.clone();
+    let mut chips = div().flex().flex_wrap().gap_1p5();
+    let total_palette = palette_items.len();
+    for (idx, em) in palette_items.into_iter().enumerate() {
+        let left_svc = service.clone();
+        let right_svc = service.clone();
+        let rm_svc = service.clone();
+        chips = chips.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .bg(tokens.overlay)
+                .px_2()
+                .py_1()
+                .child(div().text_sm().child(em))
+                .child(
+                    Button::new(SharedString::from(format!("cnt-em-left-{idx}")))
+                        .label("←")
+                        .small()
+                        .disabled(idx == 0)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Err(e) = left_svc.emojis.move_by(idx, -1) {
+                                view.cnt_buddy.error = Some(e);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("cnt-em-right-{idx}")))
+                        .label("→")
+                        .small()
+                        .disabled(idx + 1 >= total_palette)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Err(e) = right_svc.emojis.move_by(idx, 1) {
+                                view.cnt_buddy.error = Some(e);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("cnt-em-rm-{idx}")))
+                        .label("×")
+                        .small()
+                        .danger()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Err(e) = rm_svc.emojis.remove(idx) {
+                                view.cnt_buddy.error = Some(e);
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    let mut emoji_card = div()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(if is_zh {
+                            format!("常用表情管理 ({total_palette})")
+                        } else {
+                            format!("Emoji Palette ({total_palette})")
+                        }),
+                )
+                .child(
+                    Button::new("cnt-em-reset")
+                        .label(if is_zh { "恢复默认" } else { "Reset" })
+                        .small()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            match reset_emoji_svc.emojis.reset_default() {
+                                Ok(_) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if is_zh {
+                                        "已恢复默认表情列表".to_owned()
+                                    } else {
+                                        "Emoji palette reset".to_owned()
+                                    });
+                                }
+                                Err(e) => view.cnt_buddy.error = Some(e),
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(chips);
+
+    if let Some(palette_input) = view.cnt_buddy.palette_emoji_input.clone() {
+        emoji_card = emoji_card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(180.0)).child(Input::new(&palette_input)))
+                .child(
+                    Button::new("cnt-em-add")
+                        .label(if is_zh { "添加表情" } else { "Add Emoji" })
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let val = view
+                                .cnt_buddy
+                                .palette_emoji_input
+                                .as_ref()
+                                .map(|i| i.read(cx).value().to_string())
+                                .unwrap_or_default();
+                            match add_emoji_svc.emojis.add(&val) {
+                                Ok(_) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if is_zh {
+                                        format!("已添加表情：{}", val.trim())
+                                    } else {
+                                        format!("Added emoji: {}", val.trim())
+                                    });
+                                }
+                                Err(e) => view.cnt_buddy.error = Some(e),
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
     let mut root = div()
         .flex()
         .flex_col()
@@ -1062,7 +1227,8 @@ pub(super) fn content(
         .child(status_badge)
         .child(form_card)
         .child(peers_card)
-        .child(rel_card);
+        .child(rel_card)
+        .child(emoji_card);
 
     if let Some(notice) = &view.cnt_buddy.notice {
         root = root.child(

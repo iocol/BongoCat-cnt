@@ -1920,6 +1920,7 @@ mod tests {
             stats_backup_dir: dir.join("backup"),
             legacy_store_dir: dir.join("legacy"),
             legacy_stats_json: dir.join("legacy").join("stats.json"),
+            emojis_json: dir.join("emojis.json"),
         };
         let sink = crate::events::noop_sink();
         let stats = StatsState::initialize(&paths, sink.clone()).unwrap();
@@ -2011,6 +2012,7 @@ mod tests {
             stats_backup_dir: dir.join("backup"),
             legacy_store_dir: dir.join("legacy"),
             legacy_stats_json: dir.join("legacy").join("stats.json"),
+            emojis_json: dir.join("emojis.json"),
         };
         let sink = crate::events::noop_sink();
         let stats = StatsState::initialize(&paths, sink.clone()).unwrap();

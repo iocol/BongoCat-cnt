@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{borrow::Cow, fs, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DirectoryOpenError {
@@ -26,6 +26,13 @@ impl DirectoryOpenError {
     }
 }
 
+/// Ask the operating system to open a directory in the file manager.
+///
+/// The call is synchronous and **must not be made from a GPUI callback holding
+/// the framework's `App` borrow**: on Windows, `opener::open` calls
+/// `ShellExecuteW`, which pumps the calling thread's Win32 message queue before
+/// returning and can re-enter GPUI foreground tasks (`RefCell already borrowed`
+/// panic / `0xc0000409`). Run this on a background thread or executor.
 pub fn open_directory(path: &Path) -> Result<(), DirectoryOpenError> {
     open_directory_with(path, launch_directory)
 }
@@ -46,7 +53,25 @@ fn open_directory_with(
 }
 
 fn launch_directory(path: &Path) -> Result<(), DirectoryOpenError> {
-    opener::open(path).map_err(|_| DirectoryOpenError::LaunchFailed)
+    #[cfg(target_os = "windows")]
+    let target = strip_windows_verbatim_prefix(path);
+    #[cfg(not(target_os = "windows"))]
+    let target: Cow<'_, Path> = Cow::Borrowed(path);
+    opener::open(target.as_ref()).map_err(|_| DirectoryOpenError::LaunchFailed)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
+    if let Some(raw) = path.to_str()
+        && let Some(rest) = raw.strip_prefix(r"\\?\")
+    {
+        let bytes = rest.as_bytes();
+        // Only strip `\\?\C:\...` drive-letter verbatim paths; leave `\\?\UNC\...` intact.
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Cow::Owned(std::path::PathBuf::from(rest));
+        }
+    }
+    Cow::Borrowed(path)
 }
 
 #[cfg(test)]
@@ -107,5 +132,21 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert_eq!(launched, Some(canonical));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\test\data")).as_ref(),
+            Path::new(r"C:\Users\test\data")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")).as_ref(),
+            Path::new(r"\\?\UNC\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\Users\test\data")).as_ref(),
+            Path::new(r"C:\Users\test\data")
+        );
     }
 }

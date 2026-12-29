@@ -53,6 +53,7 @@ pub(crate) struct OverlayWindowState {
     pub(crate) plugin_interaction_sender: Option<SyncSender<OverlayPluginInteraction>>,
     pub(crate) sizing: WindowSizing,
     pub(crate) drag: Option<ResizeDrag>,
+    pub(crate) right_click_on_plugin_target: bool,
 }
 
 impl OverlayWindow {
@@ -142,6 +143,7 @@ impl OverlayWindow {
             plugin_interaction_sender: None,
             sizing,
             drag: None,
+            right_click_on_plugin_target: false,
         });
         let hwnd = unsafe {
             CreateWindowExW(

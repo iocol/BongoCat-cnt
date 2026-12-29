@@ -24,15 +24,28 @@ use bongocat_plugin_hud::{
 };
 use bongocat_runtime::RuntimeClient;
 
-use crate::cnt_hud::{CntHudBubble, CntHudScene, PICKER_EMOJIS, render_cnt_hud};
+use crate::cnt_hud::{
+    CntHudBubble, CntHudScene, FloatingEmojiView, HornView, render_cnt_hud,
+};
 
 pub(crate) const CNT_PLUGIN_ID: &str = "com.bongocat.cnt";
-const REACTION_TOAST_DURATION: Duration = Duration::from_secs(8);
+const REACTION_TOAST_DURATION: Duration = Duration::from_secs(5);
 const REACTION_POP_IN_DURATION: Duration = Duration::from_millis(300);
 const REACTION_BEAT_DURATION: Duration = Duration::from_millis(300);
 const REACTION_FADE_OUT_DURATION: Duration = Duration::from_millis(500);
 const REACTION_PULSE_DURATION: Duration = Duration::from_millis(180);
+const HORN_DURATION: Duration = Duration::from_millis(2400);
+const FLOATING_EMOJI_DURATION: Duration = Duration::from_millis(2800);
+const MAX_FLOATING_EMOJIS: usize = 24;
 const MAX_REACTION_QUEUE: usize = 32;
+const TRAY_PAGE_SIZE: usize = 7;
+
+#[derive(Clone, Debug)]
+struct FloatingEmoji {
+    emoji: String,
+    spawned_at: Instant,
+    drift: f32,
+}
 
 #[derive(Clone, Debug)]
 struct ActiveReaction {
@@ -55,10 +68,14 @@ struct CntLiveState {
     last_error: Option<String>,
     reaction_queue: VecDeque<ReactionBeat>,
     active_reaction: Option<ActiveReaction>,
+    floating_emojis: Vec<FloatingEmoji>,
+    horn: Option<(Instant, Instant)>,
+    drift_counter: u64,
     last_pulse_active: bool,
     details_open: bool,
     details_page: u8,
     emoji_bar_peer: Option<String>,
+    tray_page: usize,
     is_gamepad_mode: bool,
     dirty: bool,
     last_keyboard_activity: u64,
@@ -78,10 +95,14 @@ impl Default for CntLiveState {
             last_error: None,
             reaction_queue: VecDeque::new(),
             active_reaction: None,
+            floating_emojis: Vec::new(),
+            horn: None,
+            drift_counter: 0,
             last_pulse_active: false,
             details_open: false,
             details_page: 0,
             emoji_bar_peer: None,
+            tray_page: 0,
             is_gamepad_mode: false,
             dirty: true,
             last_keyboard_activity: 0,
@@ -213,12 +234,15 @@ impl CntBridge {
         Arc::clone(&self.service)
     }
 
-    /// Returns true while a bubble is popping in, bouncing on a combo beat,
-    /// fading out, or waiting for queued rhythm beats.
+    /// Returns true while a bubble/horn/rising emoji fountain is animating or
+    /// waiting for queued rhythm beats.
     pub(crate) fn is_animating_reaction(&self) -> bool {
         let now = Instant::now();
         self.live.lock().ok().is_some_and(|state| {
-            if !state.reaction_queue.is_empty() {
+            if !state.reaction_queue.is_empty()
+                || !state.floating_emojis.is_empty()
+                || state.horn.is_some_and(|(_, exp)| exp > now)
+            {
                 return true;
             }
             let Some(active) = state.active_reaction.as_ref() else {
@@ -355,22 +379,37 @@ impl CntBridge {
                             state.dirty = true;
                         }
                         id if id.starts_with("peer_select:") => {
-                            let peer_id = id["peer_select:".len()..].to_owned();
-                            if state.emoji_bar_peer.as_deref() == Some(peer_id.as_str()) {
-                                state.emoji_bar_peer = None;
-                            } else {
-                                state.emoji_bar_peer = Some(peer_id);
+                            if let Some(rest) = id.strip_prefix("peer_select:") {
+                                let peer_id = rest.to_owned();
+                                if state.emoji_bar_peer.as_deref() == Some(peer_id.as_str()) {
+                                    state.emoji_bar_peer = None;
+                                } else {
+                                    state.emoji_bar_peer = Some(peer_id);
+                                }
+                                state.dirty = true;
                             }
+                        }
+                        "tray_prev" => {
+                            state.tray_page = state.tray_page.saturating_sub(1);
+                            state.dirty = true;
+                        }
+                        "tray_next" => {
+                            let len = self.service.emojis.list().len();
+                            let max_page = len.div_ceil(TRAY_PAGE_SIZE).saturating_sub(1);
+                            state.tray_page = (state.tray_page + 1).min(max_page);
                             state.dirty = true;
                         }
                         id if id.starts_with("react_emoji:") => {
-                            let idx: Option<usize> = id["react_emoji:".len()..].parse().ok();
+                            let idx: Option<usize> = id
+                                .strip_prefix("react_emoji:")
+                                .and_then(|s| s.parse().ok());
                             let target_id = state
                                 .emoji_bar_peer
                                 .clone()
                                 .or_else(|| state.peers.iter().find(|p| p.online).map(|p| p.client_id.clone()));
+                            let emojis = self.service.emojis.list();
                             if let (Some(idx), Some(target_id)) = (idx, target_id)
-                                && let Some((emoji, _)) = PICKER_EMOJIS.get(idx)
+                                && let Some(emoji) = emojis.get(idx)
                             {
                                 let peer_name = state
                                     .peers
@@ -381,7 +420,7 @@ impl CntBridge {
                                 match self
                                     .service
                                     .buddy
-                                    .send_reaction(target_id, (*emoji).to_owned())
+                                    .send_reaction(target_id, emoji.clone())
                                 {
                                     Ok(combo) => {
                                         let now = Instant::now();
@@ -396,7 +435,7 @@ impl CntBridge {
                                         state.active_reaction = Some(ActiveReaction {
                                             from_client_id: "self".to_owned(),
                                             from_nickname: format!("已发给 {peer_name}"),
-                                            emoji: (*emoji).to_owned(),
+                                            emoji: emoji.clone(),
                                             combo,
                                             started_at,
                                             last_beat_at: now,
@@ -413,7 +452,10 @@ impl CntBridge {
                             }
                         }
                         id if id.starts_with("react:") => {
-                            let target_id = id["react:".len()..].to_owned();
+                            let Some(rest) = id.strip_prefix("react:") else {
+                                continue;
+                            };
+                            let target_id = rest.to_owned();
                             let peer_name = state
                                 .peers
                                 .iter()
@@ -498,13 +540,46 @@ impl CntBridge {
                 state.active_reaction = Some(ActiveReaction {
                     from_client_id: beat.from_client_id,
                     from_nickname: beat.from_nickname,
-                    emoji: beat.emoji,
+                    emoji: beat.emoji.clone(),
                     combo: beat.combo,
                     started_at,
                     last_beat_at: now,
                     beat_pulse_until: now + REACTION_PULSE_DURATION,
                     expires_at: now + REACTION_TOAST_DURATION,
                 });
+                // Spawn 1.1.5 swaying rising emoji particle + activate `📢` horn.
+                state.drift_counter = state.drift_counter.wrapping_add(1);
+                let hash = state
+                    .drift_counter
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let drift = ((hash >> 48) as f32 / 32767.5) - 1.0;
+                if state.floating_emojis.len() >= MAX_FLOATING_EMOJIS {
+                    state.floating_emojis.remove(0);
+                }
+                state.floating_emojis.push(FloatingEmoji {
+                    emoji: beat.emoji,
+                    spawned_at: now,
+                    drift: drift.clamp(-1.0, 1.0),
+                });
+                let horn_start = state
+                    .horn
+                    .filter(|(_, exp)| *exp > now)
+                    .map(|(st, _)| st)
+                    .unwrap_or(now);
+                state.horn = Some((horn_start, now + HORN_DURATION));
+                state.dirty = true;
+            }
+            let prev_float_count = state.floating_emojis.len();
+            state
+                .floating_emojis
+                .retain(|item| now.saturating_duration_since(item.spawned_at) < FLOATING_EMOJI_DURATION);
+            if state.floating_emojis.len() != prev_float_count {
+                state.dirty = true;
+            }
+            let active_horn = state.horn.filter(|(_, exp)| *exp > now);
+            if active_horn.is_none() && state.horn.is_some() {
+                state.horn = None;
                 state.dirty = true;
             }
             let active_reaction = state
@@ -512,11 +587,13 @@ impl CntBridge {
                 .as_ref()
                 .filter(|r| r.expires_at > now)
                 .cloned();
-            let animating_now = active_reaction.as_ref().is_some_and(|r| {
-                now.saturating_duration_since(r.started_at) < REACTION_POP_IN_DURATION
-                    || now.saturating_duration_since(r.last_beat_at) < REACTION_BEAT_DURATION
-                    || r.expires_at.saturating_duration_since(now) < REACTION_FADE_OUT_DURATION
-            });
+            let animating_now = !state.floating_emojis.is_empty()
+                || active_horn.is_some()
+                || active_reaction.as_ref().is_some_and(|r| {
+                    now.saturating_duration_since(r.started_at) < REACTION_POP_IN_DURATION
+                        || now.saturating_duration_since(r.last_beat_at) < REACTION_BEAT_DURATION
+                        || r.expires_at.saturating_duration_since(now) < REACTION_FADE_OUT_DURATION
+                });
             let settle_frame = self.was_animating_reaction && !animating_now;
             self.was_animating_reaction = animating_now;
             let pulse_active = active_reaction
@@ -526,8 +603,9 @@ impl CntBridge {
                 state.last_pulse_active = pulse_active;
                 state.dirty = true;
             }
-            let expired_now = active_reaction.is_none();
-            if expired_now && state.active_reaction.is_some() {
+            let expired_now =
+                active_reaction.is_none() && active_horn.is_none() && state.floating_emojis.is_empty();
+            if active_reaction.is_none() && state.active_reaction.is_some() {
                 state.active_reaction = None;
                 state.dirty = true;
             }
@@ -548,9 +626,12 @@ impl CntBridge {
                     state.summary.clone(),
                     state.peers.clone(),
                     active_reaction,
+                    active_horn,
+                    state.floating_emojis.clone(),
                     state.details_open,
                     state.details_page,
                     state.emoji_bar_peer.clone(),
+                    state.tray_page,
                     state.is_gamepad_mode,
                 ),
                 expired_transition,
@@ -566,17 +647,22 @@ impl CntBridge {
             summary,
             peers,
             active_reaction,
+            active_horn,
+            floating_emojis,
             details_open,
             details_page,
             emoji_bar_peer,
+            tray_page,
             is_gamepad,
         ) = snapshot;
         let Some(summary) = summary else {
             return;
         };
         let show_pill = summary.display.visible;
+        let has_fx = active_reaction.is_some() || active_horn.is_some() || !floating_emojis.is_empty();
+        let tray_emojis = self.service.emojis.list();
         let cnt_layer = if let Some(font) = &self.hud_font
-            && (show_pill || active_reaction.is_some())
+            && (show_pill || has_fx)
         {
             let bubble = active_reaction.as_ref().map(|reaction| CntHudBubble {
                 nickname: &reaction.from_nickname,
@@ -591,6 +677,18 @@ impl CntBridge {
                     .saturating_duration_since(now)
                     .as_secs_f32(),
             });
+            let horn_view = active_horn.map(|(st, exp)| HornView {
+                age_secs: now.saturating_duration_since(st).as_secs_f32(),
+                ttl_remaining_secs: exp.saturating_duration_since(now).as_secs_f32(),
+            });
+            let float_views: Vec<FloatingEmojiView<'_>> = floating_emojis
+                .iter()
+                .map(|f| FloatingEmojiView {
+                    emoji: &f.emoji,
+                    age_secs: now.saturating_duration_since(f.spawned_at).as_secs_f32(),
+                    drift: f.drift,
+                })
+                .collect();
             let scene = CntHudScene {
                 summary: &summary,
                 peers: &peers,
@@ -598,7 +696,11 @@ impl CntBridge {
                 details_open,
                 details_page,
                 emoji_bar_peer: emoji_bar_peer.as_deref(),
+                tray_emojis: &tray_emojis,
+                tray_page,
                 bubble,
+                horn: horn_view,
+                floating_emojis: &float_views,
             };
             render_cnt_hud(font, viewport, CNT_PLUGIN_ID, &scene)
                 .filter(|layer| !layer.is_empty())

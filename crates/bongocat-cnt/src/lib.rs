@@ -5,6 +5,7 @@
 //! `ayangweb/BongoCat` files only carry thin, easy-to-rebase seam hooks.
 
 pub mod buddy;
+pub mod emojis;
 pub mod events;
 pub mod hud;
 pub mod paths;
@@ -14,6 +15,7 @@ pub use buddy::{
     BuddyConfig, BuddyReaction, BuddyState, BuddyStatus, PeerInfo, RelationshipSnapshot,
     TodayStats,
 };
+pub use emojis::{DEFAULT_EMOJIS, EmojiStore, MAX_EMOJIS};
 pub use events::{CntEvent, CntEventSink, noop_sink};
 pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
 pub use paths::CntPaths;
@@ -27,6 +29,7 @@ pub struct CntService {
     pub paths: CntPaths,
     pub stats: StatsState,
     pub buddy: Arc<BuddyState>,
+    pub emojis: EmojiStore,
     sink: CntEventSink,
 }
 
@@ -39,10 +42,12 @@ impl CntService {
     pub fn initialize_at(paths: CntPaths, sink: CntEventSink) -> Result<Self, String> {
         let stats = StatsState::initialize(&paths, sink.clone())?;
         let buddy = Arc::new(BuddyState::initialize(&paths, stats.clone(), sink.clone())?);
+        let emojis = EmojiStore::initialize(&paths);
         Ok(Self {
             paths,
             stats,
             buddy,
+            emojis,
             sink,
         })
     }

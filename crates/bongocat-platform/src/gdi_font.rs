@@ -596,3 +596,254 @@ pub fn trim_process_working_set() {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
+
+/// Rasterizes an emoji string in full native Windows color (`COLR`/`CPAL` Fluent Emoji)
+/// using Direct2D + DirectWrite (`D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT`) onto a
+/// software WIC bitmap.
+///
+/// Returns tightly cropped premultiplied RGBA8 `(width, height, pixels)`.
+pub fn rasterize_color_emoji(emoji: &str, size_px: f32) -> Option<(u32, u32, Vec<u8>)> {
+    use std::sync::OnceLock;
+    type EmojiCache = Mutex<HashMap<(String, u16), Option<(u32, u32, Vec<u8>)>>>;
+    static CACHE: OnceLock<EmojiCache> = OnceLock::new();
+
+    if emoji.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
+        return None;
+    }
+    // Quantize to 2px buckets (`8..=128`) so rising emoji animations hit cache cleanly.
+    let key_size = ((size_px * 0.5).round().clamp(4.0, 64.0) as u16) * 2;
+    let key = (emoji.to_owned(), key_size);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let rendered = render_color_emoji_d2d(emoji, f32::from(key_size));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, rendered.clone());
+    }
+    rendered
+}
+
+fn render_color_emoji_d2d(emoji: &str, size_px: f32) -> Option<(u32, u32, Vec<u8>)> {
+    use std::cell::RefCell;
+    use windows::{
+        Win32::{
+            Graphics::{
+                Direct2D::{
+                    Common::{
+                        D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+                    },
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    D2D1CreateFactory, ID2D1Factory,
+                },
+                DirectWrite::{
+                    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
+                },
+                Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                Imaging::{
+                    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+                    WICBitmapCacheOnLoad,
+                },
+            },
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            },
+        },
+        core::w,
+    };
+
+    struct D2dEmojiResources {
+        wic: IWICImagingFactory,
+        d2d: ID2D1Factory,
+        dwrite: IDWriteFactory,
+    }
+
+    thread_local! {
+        static D2D_EMOJI_RESOURCES: RefCell<Option<D2dEmojiResources>> = const { RefCell::new(None) };
+    }
+
+    let canvas_dim = (size_px * 1.75).ceil().clamp(16.0, 256.0) as u32;
+    let stride = canvas_dim.checked_mul(4)?;
+    let byte_len = stride.checked_mul(canvas_dim)? as usize;
+    let mut bgra = vec![0u8; byte_len];
+
+    // SAFETY: Standard Win32 COM + WIC + Direct2D + DirectWrite software rendering.
+    // Factories are cached per-thread so animations avoid repeated COM factory creation.
+    let ok = D2D_EMOJI_RESOURCES.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            unsafe {
+                // Ignore RPC_E_CHANGED_MODE if the calling thread was already initialized.
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                let d2d: ID2D1Factory =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+                let dwrite: IDWriteFactory =
+                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                *guard = Some(D2dEmojiResources { wic, d2d, dwrite });
+            }
+        }
+        let res = guard.as_ref()?;
+        unsafe {
+            let bitmap = res
+                .wic
+                .CreateBitmap(
+                    canvas_dim,
+                    canvas_dim,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )
+                .ok()?;
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = res.d2d.CreateWicBitmapRenderTarget(&bitmap, &props).ok()?;
+
+            let format = res
+                .dwrite
+                .CreateTextFormat(
+                    w!("Segoe UI Emoji"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    w!("en-us"),
+                )
+                .ok()?;
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            let brush = rt
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    None,
+                )
+                .ok()?;
+
+            let utf16: Vec<u16> = emoji.encode_utf16().collect();
+            let rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: canvas_dim as f32,
+                bottom: canvas_dim as f32,
+            };
+
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            rt.DrawText(
+                &utf16,
+                &format,
+                &rect,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            rt.EndDraw(None, None).ok()?;
+
+            bitmap.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+            Some(true)
+        }
+    })?;
+    if !ok {
+        return None;
+    }
+
+    let mut min_x = canvas_dim;
+    let mut min_y = canvas_dim;
+    let mut max_x = 0_u32;
+    let mut max_y = 0_u32;
+    let mut any_ink = false;
+    for y in 0..canvas_dim {
+        for x in 0..canvas_dim {
+            let i = ((y * canvas_dim + x) * 4) as usize;
+            if bgra[i + 3] > 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                any_ink = true;
+            }
+        }
+    }
+    if !any_ink {
+        return None;
+    }
+
+    let width = max_x - min_x + 1;
+    let height = max_y - min_y + 1;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for row in 0..height {
+        for col in 0..width {
+            let si = (((min_y + row) * canvas_dim + (min_x + col)) * 4) as usize;
+            let di = ((row * width + col) * 4) as usize;
+            // Convert PBGRA -> premultiplied RGBA.
+            rgba[di] = bgra[si + 2];
+            rgba[di + 1] = bgra[si + 1];
+            rgba[di + 2] = bgra[si];
+            rgba[di + 3] = bgra[si + 3];
+        }
+    }
+    Some((width, height, rgba))
+}
+
+#[cfg(test)]
+mod color_emoji_tests {
+    use super::*;
+
+    #[test]
+    fn rasterize_color_emoji_produces_full_color_pixels() {
+        let (w, h, rgba) = rasterize_color_emoji("🐱", 24.0).expect("cat emoji bitmap");
+        assert!(w > 8 && h > 8, "unexpected size: {w}x{h}");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let has_color = rgba
+            .chunks_exact(4)
+            .any(|p| p[3] > 200 && (p[0] != p[1] || p[1] != p[2]));
+        assert!(has_color, "expected multicolor COLR/CPAL pixels, got monochrome");
+
+        let (hw, hh, hrgba) = rasterize_color_emoji("❤️", 24.0).expect("heart emoji bitmap");
+        assert!(hw > 8 && hh > 8);
+        let has_red = hrgba
+            .chunks_exact(4)
+            .any(|p| p[3] > 200 && p[0] > 180 && p[0] > p[1].saturating_add(40));
+        assert!(has_red, "expected glossy red heart pixels");
+    }
+
+    #[test]
+    fn rasterize_color_emoji_rejects_invalid_inputs() {
+        assert!(rasterize_color_emoji("", 24.0).is_none());
+        assert!(rasterize_color_emoji("🐱", 0.0).is_none());
+        assert!(rasterize_color_emoji("🐱", -10.0).is_none());
+        assert!(rasterize_color_emoji("🐱", f32::NAN).is_none());
+        assert!(rasterize_color_emoji("🐱", f32::INFINITY).is_none());
+    }
+}

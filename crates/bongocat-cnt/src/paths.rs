@@ -16,6 +16,8 @@ pub struct CntPaths {
     pub legacy_stats_json: PathBuf,
     /// `%APPDATA%\com.ayangweb.BongoCat\stats-migration-backup`
     pub stats_backup_dir: PathBuf,
+    /// `%APPDATA%\com.ayangweb.BongoCat\emojis.json`
+    pub emojis_json: PathBuf,
 }
 
 impl CntPaths {
@@ -29,6 +31,7 @@ impl CntPaths {
         let stats_db = data_dir.join("stats.sqlite3");
         let legacy_stats_json = legacy_store_dir.join("stats.json");
         let stats_backup_dir = data_dir.join("stats-migration-backup");
+        let emojis_json = data_dir.join("emojis.json");
 
         fs::create_dir_all(&data_dir).map_err(|error| format!("create data dir: {error}"))?;
         Ok(Self {
@@ -37,6 +40,7 @@ impl CntPaths {
             stats_db,
             legacy_stats_json,
             stats_backup_dir,
+            emojis_json,
         })
     }
 }

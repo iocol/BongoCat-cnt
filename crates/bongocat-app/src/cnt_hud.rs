@@ -34,13 +34,24 @@ pub(crate) struct CntHudBubble<'a> {
 
 pub(crate) const PICKER_EMOJIS: [(&str, [f32; 3]); 7] = [
     ("🐱", [1.0, 0.72, 0.30]),
-    ("❤", [1.0, 0.30, 0.43]),
+    ("❤️", [1.0, 0.30, 0.43]),
     ("👍", [1.0, 0.76, 0.28]),
     ("😂", [1.0, 0.85, 0.30]),
     ("🎉", [1.0, 0.48, 0.78]),
     ("🤩", [1.0, 0.79, 0.23]),
     ("🔥", [1.0, 0.42, 0.17]),
 ];
+
+pub(crate) struct FloatingEmojiView<'a> {
+    pub(crate) emoji: &'a str,
+    pub(crate) age_secs: f32,
+    pub(crate) drift: f32,
+}
+
+pub(crate) struct HornView {
+    pub(crate) age_secs: f32,
+    pub(crate) ttl_remaining_secs: f32,
+}
 
 pub(crate) struct CntHudScene<'a> {
     pub(crate) summary: &'a StatsSummary,
@@ -49,8 +60,14 @@ pub(crate) struct CntHudScene<'a> {
     pub(crate) details_open: bool,
     pub(crate) details_page: u8,
     pub(crate) emoji_bar_peer: Option<&'a str>,
+    pub(crate) tray_emojis: &'a [String],
+    pub(crate) tray_page: usize,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
+    pub(crate) horn: Option<HornView>,
+    pub(crate) floating_emojis: &'a [FloatingEmojiView<'a>],
 }
+
+const TRAY_PAGE_SIZE: usize = 7;
 
 struct RenderedPart {
     origin_x: f32, // device px
@@ -109,6 +126,17 @@ pub(crate) fn render_cnt_hud(
         && let Some(bubble_part) = render_bubble(font, viewport, bubble, logical_w, logical_h)
     {
         parts.push(bubble_part);
+    }
+
+    if let Some(fountain_part) = render_fountain_and_horn(
+        font,
+        viewport,
+        scene.horn.as_ref(),
+        scene.floating_emojis,
+        logical_w,
+        logical_h,
+    ) {
+        parts.push(fountain_part);
     }
 
     if parts.is_empty() {
@@ -306,15 +334,27 @@ fn render_details(
 
         let show_emoji_bar = scene
             .emoji_bar_peer
-            .is_some_and(|sel| online.iter().any(|p| p.client_id == sel));
+            .is_some_and(|sel| online.iter().any(|p| p.client_id == sel))
+            && !scene.tray_emojis.is_empty();
         let emoji_tile = 22.0_f32;
         let emoji_gap = 3.0_f32;
         let emoji_pad_x = 5.0_f32;
         let emoji_pad_y = 4.0_f32;
-        let bar_w = PICKER_EMOJIS.len() as f32 * emoji_tile
-            + (PICKER_EMOJIS.len() - 1) as f32 * emoji_gap
-            + emoji_pad_x * 2.0;
-        let bar_h = emoji_tile + emoji_pad_y * 2.0;
+        let has_pages = scene.tray_emojis.len() > TRAY_PAGE_SIZE;
+        let page_count = scene.tray_emojis.len().div_ceil(TRAY_PAGE_SIZE).max(1);
+        let cur_page = scene.tray_page.min(page_count - 1);
+        let start_idx = cur_page * TRAY_PAGE_SIZE;
+        let end_idx = (start_idx + TRAY_PAGE_SIZE).min(scene.tray_emojis.len());
+        let visible_count = end_idx.saturating_sub(start_idx).max(1);
+        let nav_w = if has_pages { 12.0 } else { 0.0 };
+        let nav_gap = if has_pages { 3.0 } else { 0.0 };
+        let progress_h = if has_pages { 3.5 } else { 0.0 };
+
+        let bar_w = visible_count as f32 * emoji_tile
+            + visible_count.saturating_sub(1) as f32 * emoji_gap
+            + emoji_pad_x * 2.0
+            + (nav_w + nav_gap) * 2.0;
+        let bar_h = emoji_tile + emoji_pad_y * 2.0 + progress_h;
         let bar_gap = 3.0_f32;
 
         let total_w = if show_emoji_bar {
@@ -447,8 +487,44 @@ fn render_details(
             canvas.fill_rounded_rect(bar_rect, 8.0 * scale, [0.08, 0.10, 0.13, 0.88]);
             canvas.stroke_rounded_rect(bar_rect, 8.0 * scale, [1.0, 1.0, 1.0, 0.14], scale);
 
-            for (idx, (emoji, rgb)) in PICKER_EMOJIS.iter().enumerate() {
-                let tx = bar_x + emoji_pad_x + idx as f32 * (emoji_tile + emoji_gap);
+            let mut tile_start_x = bar_x + emoji_pad_x;
+            if has_pages {
+                let prev_rect = HudRect::new(
+                    tile_start_x * scale,
+                    (bar_y + emoji_pad_y) * scale,
+                    nav_w * scale,
+                    emoji_tile * scale,
+                );
+                let prev_color = if cur_page > 0 {
+                    [1.0, 1.0, 1.0, 0.86]
+                } else {
+                    [1.0, 1.0, 1.0, 0.30]
+                };
+                let lw = font.measure_text("<", 9.0 * scale);
+                canvas.draw_text_centered(
+                    font,
+                    "<",
+                    prev_rect.x + (prev_rect.width - lw) * 0.5,
+                    prev_rect.y + prev_rect.height * 0.5,
+                    9.0 * scale,
+                    prev_color,
+                );
+                targets.push(HudTarget {
+                    plugin: plugin_id.to_owned(),
+                    id: "tray_prev".to_owned(),
+                    rect: HudRect::new(
+                        (x + tile_start_x) * scale,
+                        (y + bar_y + emoji_pad_y) * scale,
+                        nav_w * scale,
+                        emoji_tile * scale,
+                    ),
+                });
+                tile_start_x += nav_w + nav_gap;
+            }
+
+            for (slot_idx, global_idx) in (start_idx..end_idx).enumerate() {
+                let emoji = &scene.tray_emojis[global_idx];
+                let tx = tile_start_x + slot_idx as f32 * (emoji_tile + emoji_gap);
                 let ty = bar_y + emoji_pad_y;
                 if tx + emoji_tile > bar_x + actual_bar_w {
                     break;
@@ -460,20 +536,27 @@ fn render_details(
                     emoji_tile * scale,
                 );
                 canvas.fill_rounded_rect(trect, 5.0 * scale, [1.0, 1.0, 1.0, 0.08]);
-                let label = sanitize_bubble_emoji(emoji, font);
-                let ep = 12.5 * scale;
-                let lw = font.measure_text(&label, ep);
-                canvas.draw_text_centered(
-                    font,
-                    &label,
-                    trect.x + (trect.width - lw) * 0.5,
-                    trect.y + trect.height * 0.5,
-                    ep,
-                    [rgb[0], rgb[1], rgb[2], 0.98],
-                );
+                if let Some((ew, eh, ergba)) = color_emoji_bitmap(emoji, 14.5 * scale) {
+                    let ox = (trect.x + (trect.width - ew as f32) * 0.5).round() as i64;
+                    let oy = (trect.y + (trect.height - eh as f32) * 0.5).round() as i64;
+                    canvas.blit_premul_alpha(ox, oy, ew, eh, &ergba, 1.0);
+                } else {
+                    let label = sanitize_bubble_emoji(emoji, font);
+                    let rgb = emoji_tint(emoji);
+                    let ep = 12.5 * scale;
+                    let lw = font.measure_text(&label, ep);
+                    canvas.draw_text_centered(
+                        font,
+                        &label,
+                        trect.x + (trect.width - lw) * 0.5,
+                        trect.y + trect.height * 0.5,
+                        ep,
+                        [rgb[0], rgb[1], rgb[2], 0.98],
+                    );
+                }
                 targets.push(HudTarget {
                     plugin: plugin_id.to_owned(),
-                    id: format!("react_emoji:{idx}"),
+                    id: format!("react_emoji:{global_idx}"),
                     rect: HudRect::new(
                         (x + tx) * scale,
                         (y + ty) * scale,
@@ -481,6 +564,68 @@ fn render_details(
                         emoji_tile * scale,
                     ),
                 });
+            }
+
+            if has_pages {
+                let next_x = bar_x + actual_bar_w - emoji_pad_x - nav_w;
+                let next_rect = HudRect::new(
+                    next_x * scale,
+                    (bar_y + emoji_pad_y) * scale,
+                    nav_w * scale,
+                    emoji_tile * scale,
+                );
+                let next_color = if cur_page + 1 < page_count {
+                    [1.0, 1.0, 1.0, 0.86]
+                } else {
+                    [1.0, 1.0, 1.0, 0.30]
+                };
+                let rw = font.measure_text(">", 9.0 * scale);
+                canvas.draw_text_centered(
+                    font,
+                    ">",
+                    next_rect.x + (next_rect.width - rw) * 0.5,
+                    next_rect.y + next_rect.height * 0.5,
+                    9.0 * scale,
+                    next_color,
+                );
+                targets.push(HudTarget {
+                    plugin: plugin_id.to_owned(),
+                    id: "tray_next".to_owned(),
+                    rect: HudRect::new(
+                        (x + next_x) * scale,
+                        (y + bar_y + emoji_pad_y) * scale,
+                        nav_w * scale,
+                        emoji_tile * scale,
+                    ),
+                });
+
+                // Sleek bottom scroll progress track matching 1.1.5 `.tray-progress`.
+                let track_x = bar_x + emoji_pad_x;
+                let track_w = (actual_bar_w - emoji_pad_x * 2.0).max(8.0);
+                let track_y = bar_y + bar_h - 3.5;
+                let track_h = 2.0;
+                canvas.fill_rounded_rect(
+                    HudRect::new(
+                        track_x * scale,
+                        track_y * scale,
+                        track_w * scale,
+                        track_h * scale,
+                    ),
+                    track_h * 0.5 * scale,
+                    [1.0, 1.0, 1.0, 0.14],
+                );
+                let seg_w = track_w / page_count as f32;
+                let fill_x = track_x + seg_w * cur_page as f32;
+                canvas.fill_rounded_rect(
+                    HudRect::new(
+                        fill_x * scale,
+                        track_y * scale,
+                        seg_w * scale,
+                        track_h * scale,
+                    ),
+                    track_h * 0.5 * scale,
+                    [1.0, 1.0, 1.0, 0.65],
+                );
             }
         }
 
@@ -661,13 +806,18 @@ fn render_bubble(
     };
     let y_offset = pop_y + beat_hop + fade_float;
 
+    let color_emoji = color_emoji_bitmap(bubble.emoji, 15.5 * scale);
     let emoji_text = sanitize_bubble_emoji(bubble.emoji, font);
     let nick_text = truncate_chars(bubble.nickname, 12);
     let emoji_px = BUBBLE_EMOJI_SIZE * scale;
     let text_px = BUBBLE_TEXT_SIZE * scale;
     let badge_px = BUBBLE_BADGE_SIZE * scale;
 
-    let emoji_w = font.measure_text(&emoji_text, emoji_px) / scale;
+    let emoji_w = if let Some((ew, _, _)) = &color_emoji {
+        *ew as f32 / scale
+    } else {
+        font.measure_text(&emoji_text, emoji_px) / scale
+    };
     let nick_w = font.measure_text(&nick_text, text_px) / scale;
     let has_badge = bubble.combo >= 2;
     let badge_text = if has_badge {
@@ -709,40 +859,32 @@ fn render_bubble(
     let cx = bx + bw * 0.5;
     let bubble_rect = HudRect::new(bx, by, bw, bh);
 
-    // Soft drop shadow beneath speech bubble.
-    let shadow_rect = HudRect::new(bx, by + 1.8 * scale, bw, bh);
-    canvas.fill_rounded_rect(shadow_rect, radius, [0.08, 0.10, 0.14, 0.18 * alpha]);
+    // 2.0.0-style compact dark frosted pill at top-center (crisp over both light & dark walls).
+    let shadow_rect = HudRect::new(bx, by + 1.4 * scale, bw, bh);
+    canvas.fill_rounded_rect(shadow_rect, radius, [0.0, 0.0, 0.0, 0.22 * alpha]);
 
-    // Cream-white comic speech bubble body + downward triangle tail.
-    let fill = [1.0, 0.996, 0.988, 0.96 * alpha];
-    let border = [0.12, 0.15, 0.20, 0.22 * alpha];
+    let fill = [0.08, 0.08, 0.10, 0.78 * alpha];
+    let border = [1.0, 1.0, 1.0, 0.16 * alpha];
     canvas.fill_rounded_rect(bubble_rect, radius, fill);
     canvas.stroke_rounded_rect(bubble_rect, radius, border, (1.0 * scale).max(1.0));
 
-    let tail_y0 = by + bh - 1.5 * scale;
-    let tail_y1 = by + bh + tail_h * scale;
-    canvas.fill_triangle(
-        cx - tail_half_w * scale,
-        tail_y0,
-        cx + tail_half_w * scale,
-        tail_y0,
-        cx,
-        tail_y1,
-        fill,
-    );
-
-    // Content: emoji (vibrant accent tint), dark charcoal nickname, and QQ-style combo badge.
+    // Content: full-color emoji, crisp white nickname, and QQ-style combo badge.
     let center_y = by + bh * 0.5;
     let mut pen_x = sparkle_pad + pad_x;
-    let emoji_rgb = emoji_tint(bubble.emoji);
-    canvas.draw_text_centered(
-        font,
-        &emoji_text,
-        pen_x * scale,
-        center_y,
-        emoji_px,
-        [emoji_rgb[0], emoji_rgb[1], emoji_rgb[2], 0.98 * alpha],
-    );
+    if let Some((ew, eh, ergba)) = color_emoji {
+        let oy = (center_y - eh as f32 * 0.5).round() as i64;
+        canvas.blit_premul_alpha((pen_x * scale).round() as i64, oy, ew, eh, &ergba, alpha);
+    } else {
+        let emoji_rgb = emoji_tint(bubble.emoji);
+        canvas.draw_text_centered(
+            font,
+            &emoji_text,
+            pen_x * scale,
+            center_y,
+            emoji_px,
+            [emoji_rgb[0], emoji_rgb[1], emoji_rgb[2], 0.98 * alpha],
+        );
+    }
     pen_x += emoji_w + 4.0;
     canvas.draw_text_centered(
         font,
@@ -750,7 +892,7 @@ fn render_bubble(
         pen_x * scale,
         center_y,
         text_px,
-        [0.14, 0.16, 0.22, 0.94 * alpha],
+        [1.0, 1.0, 1.0, 0.94 * alpha],
     );
     pen_x += nick_w;
 
@@ -801,8 +943,9 @@ fn render_bubble(
     }
 
     let origin_x_log = ((logical_w - canvas_w_log) * 0.5).max(0.0);
-    let origin_y_log = (18.0 - sparkle_pad + y_offset).max(0.0);
+    let origin_y_log = (12.0 - sparkle_pad + y_offset).max(0.0);
 
+    let _ = (tail_h, tail_half_w, cx);
     Some(RenderedPart {
         origin_x: origin_x_log * scale,
         origin_y: origin_y_log * scale,
@@ -811,6 +954,146 @@ fn render_bubble(
         pixels: canvas.pixels,
         targets: Vec::new(),
     })
+}
+
+/// Renders `BongoCat-cnt v1.1.5`'s signature megaphone horn (`📢`) and swaying
+/// rising full-color emoji fountain using exact `bubble-rise` piecewise keyframes.
+fn render_fountain_and_horn(
+    font: &HudFont,
+    viewport: HudViewport,
+    horn: Option<&HornView>,
+    floating: &[FloatingEmojiView<'_>],
+    logical_w: f32,
+    logical_h: f32,
+) -> Option<RenderedPart> {
+    if horn.is_none() && floating.is_empty() {
+        return None;
+    }
+    let scale = viewport.scale;
+    let base_font = (logical_h * 0.22).clamp(16.0, 34.0);
+    let glyph_h = base_font * 1.1;
+    let anchor_bottom = (logical_h * 0.42).clamp(36.0, 58.0);
+    let rise = (logical_h - anchor_bottom - glyph_h - 8.0).max(40.0);
+    let horn_size = (base_font * 0.78).round().max(14.0);
+
+    let area_w_log = (base_font + 44.0).min(logical_w).max(48.0);
+    let bmp_w = (area_w_log * scale).ceil().max(1.0) as u32;
+    let bmp_h = viewport.height;
+    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+
+    if let Some(h) = horn {
+        let a_in = (h.age_secs / 0.20).clamp(0.0, 1.0);
+        let a_out = (h.ttl_remaining_secs / 0.30).clamp(0.0, 1.0);
+        let alpha = a_in.min(a_out);
+        if alpha > 0.01 {
+            let pop_scale = 0.4 + 0.6 * a_in;
+            let draw_px = (horn_size * pop_scale * scale).max(8.0);
+            let horn_cx = (4.0 + horn_size * 0.5) * scale;
+            let horn_cy = (logical_h - anchor_bottom + 6.0) * scale;
+            if let Some((ew, eh, ergba)) = color_emoji_bitmap("📢", draw_px) {
+                canvas.blit_premul_alpha(
+                    (horn_cx - ew as f32 * 0.5).round() as i64,
+                    (horn_cy - eh as f32 * 0.5).round() as i64,
+                    ew,
+                    eh,
+                    &ergba,
+                    alpha,
+                );
+            } else {
+                let lw = font.measure_text("!", draw_px);
+                canvas.draw_text_centered(
+                    font,
+                    "!",
+                    horn_cx - lw * 0.5,
+                    horn_cy,
+                    draw_px,
+                    [1.0, 0.78, 0.26, alpha],
+                );
+            }
+        }
+    }
+
+    for item in floating {
+        let t = (item.age_secs / 2.8).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            continue;
+        }
+        let (opacity, x_sway, y_frac, em_scale) = sample_bubble_rise_keyframe(t);
+        if opacity <= 0.01 {
+            continue;
+        }
+        let draw_px = (base_font * em_scale * scale).max(8.0);
+        let cx = (18.0 + x_sway * item.drift) * scale;
+        let cy = (logical_h - anchor_bottom - rise * y_frac) * scale;
+
+        if let Some((ew, eh, ergba)) = color_emoji_bitmap(item.emoji, draw_px) {
+            canvas.blit_premul_alpha(
+                (cx - ew as f32 * 0.5).round() as i64,
+                (cy - eh as f32 * 0.5).round() as i64,
+                ew,
+                eh,
+                &ergba,
+                opacity,
+            );
+        } else {
+            let label = sanitize_bubble_emoji(item.emoji, font);
+            let rgb = emoji_tint(item.emoji);
+            let lw = font.measure_text(&label, draw_px);
+            canvas.draw_text_centered(
+                font,
+                &label,
+                cx - lw * 0.5,
+                cy,
+                draw_px,
+                [rgb[0], rgb[1], rgb[2], opacity],
+            );
+        }
+    }
+
+    Some(RenderedPart {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: bmp_w,
+        height: bmp_h,
+        pixels: canvas.pixels,
+        targets: Vec::new(),
+    })
+}
+
+/// Exact piecewise interpolation of `BongoCat-cnt v1.1.5`'s `@keyframes bubble-rise`.
+/// Returns `(opacity, x_sway_px, y_rise_fraction, scale)`.
+fn sample_bubble_rise_keyframe(t: f32) -> (f32, f32, f32, f32) {
+    const KEYS: [(f32, f32, f32, f32, f32); 10] = [
+        // (t, opacity, x_sway_px, y_rise_frac, scale)
+        (0.00, 0.0, 0.0, 0.000, 0.35),
+        (0.08, 1.0, 6.0, 0.075, 0.90),
+        (0.16, 1.0, -4.0, 0.200, 1.00),
+        (0.26, 1.0, 10.0, 0.350, 1.02),
+        (0.38, 1.0, -8.0, 0.520, 1.00),
+        (0.50, 1.0, 5.0, 0.700, 0.99),
+        (0.62, 1.0, -12.0, 0.880, 0.98),
+        (0.74, 1.0, 7.0, 0.930, 0.97),
+        (0.86, 0.9, -5.0, 0.970, 0.96),
+        (1.00, 0.0, 2.0, 1.000, 0.94),
+    ];
+    if t <= 0.0 {
+        return (KEYS[0].1, KEYS[0].2, KEYS[0].3, KEYS[0].4);
+    }
+    for win in KEYS.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if t <= b.0 {
+            let u = (t - a.0) / (b.0 - a.0);
+            return (
+                a.1 + (b.1 - a.1) * u,
+                a.2 + (b.2 - a.2) * u,
+                a.3 + (b.3 - a.3) * u,
+                a.4 + (b.4 - a.4) * u,
+            );
+        }
+    }
+    let last = KEYS[KEYS.len() - 1];
+    (last.1, last.2, last.3, last.4)
 }
 
 fn sanitize_bubble_emoji(text: &str, font: &HudFont) -> String {
@@ -885,6 +1168,22 @@ impl MiniCanvas {
     }
 
     fn blit_premul(&mut self, ox: i64, oy: i64, w: u32, h: u32, src: &[u8]) {
+        self.blit_premul_alpha(ox, oy, w, h, src, 1.0);
+    }
+
+    fn blit_premul_alpha(
+        &mut self,
+        ox: i64,
+        oy: i64,
+        w: u32,
+        h: u32,
+        src: &[u8],
+        alpha_mul: f32,
+    ) {
+        let mul = alpha_mul.clamp(0.0, 1.0);
+        if mul <= 0.0 || src.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+            return;
+        }
         for row in 0..h {
             let ty = oy + i64::from(row);
             if ty < 0 || ty >= i64::from(self.height) {
@@ -896,14 +1195,14 @@ impl MiniCanvas {
                     continue;
                 }
                 let si = (row as usize * w as usize + col as usize) * 4;
-                let sa = f32::from(src[si + 3]) / 255.0;
+                let sa = (f32::from(src[si + 3]) / 255.0) * mul;
                 if sa <= 0.0 {
                     continue;
                 }
                 let di = (ty as usize * self.width as usize + tx as usize) * 4;
                 let inv = 1.0 - sa;
                 for c in 0..4 {
-                    let v = f32::from(src[si + c]) + f32::from(self.pixels[di + c]) * inv;
+                    let v = f32::from(src[si + c]) * mul + f32::from(self.pixels[di + c]) * inv;
                     self.pixels[di + c] = v.round().clamp(0.0, 255.0) as u8;
                 }
             }
@@ -1010,41 +1309,6 @@ impl MiniCanvas {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fill_triangle(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        color: [f32; 4],
-    ) {
-        let min_x = x0.min(x1).min(x2).floor() as i64 - 1;
-        let min_y = y0.min(y1).min(y2).floor() as i64 - 1;
-        let max_x = x0.max(x1).max(x2).ceil() as i64 + 1;
-        let max_y = y0.max(y1).max(y2).ceil() as i64 + 1;
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                // 2x2 supersampling for crisp anti-aliased tail edges.
-                let mut inside = 0_u8;
-                for sy in [0.25_f32, 0.75] {
-                    for sx in [0.25_f32, 0.75] {
-                        if point_in_triangle(x as f32 + sx, y as f32 + sy, x0, y0, x1, y1, x2, y2) {
-                            inside += 1;
-                        }
-                    }
-                }
-                if inside > 0 {
-                    let mut painted = color;
-                    painted[3] *= f32::from(inside) * 0.25;
-                    self.blend(x, y, painted);
-                }
-            }
-        }
-    }
-
     fn draw_text_centered(
         &mut self,
         font: &HudFont,
@@ -1062,7 +1326,7 @@ impl MiniCanvas {
                 continue;
             }
             let (xmin, ymin, w, h, advance, bitmap) = font.rasterize_glyph(ch, size);
-            if !bitmap.is_empty() {
+            if !bitmap.is_empty() && bitmap.len() >= w.saturating_mul(h) {
                 for row in 0..h {
                     for col in 0..w {
                         let cov = f32::from(bitmap[row * w + col]) / 255.0;
@@ -1153,6 +1417,18 @@ impl MiniCanvas {
     }
 }
 
+fn color_emoji_bitmap(emoji: &str, size_px: f32) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        bongocat_platform::rasterize_color_emoji(emoji, size_px)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (emoji, size_px);
+        None
+    }
+}
+
 fn emoji_tint(emoji: &str) -> [f32; 3] {
     for (candidate, rgb) in PICKER_EMOJIS {
         if emoji.contains(candidate) {
@@ -1185,24 +1461,6 @@ fn rounded_coverage(px: f32, py: f32, rect: HudRect, radius: f32) -> f32 {
         }
     }
     1.0
-}
-
-fn point_in_triangle(
-    px: f32,
-    py: f32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-) -> bool {
-    let d1 = (px - x1) * (y0 - y1) - (x0 - x1) * (py - y1);
-    let d2 = (px - x2) * (y1 - y2) - (x1 - x2) * (py - y2);
-    let d3 = (px - x0) * (y2 - y0) - (x2 - x0) * (py - y0);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
 }
 
 fn rainbow_color(t: f32) -> [f32; 3] {
