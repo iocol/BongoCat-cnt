@@ -741,6 +741,9 @@ export class RelayServer {
       for (const deviceId of new Set(notify)) {
         this.#notifyRelationship(deviceId)
       }
+      if ((payload.type === 'block_device' || payload.type === 'unblock_device') && session.room) {
+        this.#broadcastRoom(session.room.id)
+      }
       safeSend(session.ws, { type: 'relationship_ack', action: payload.type })
     }
     catch (error) {

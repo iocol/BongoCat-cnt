@@ -8,7 +8,7 @@ Unicode True
   !define APP_NAME "BongoCat-cnt"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "3.8.0"
+  !define APP_VERSION "3.8.1"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "BINGHUAice / BongoCat-cnt"

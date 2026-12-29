@@ -8,6 +8,29 @@
 
 use super::*;
 
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+fn is_cnt_clickable_id(id: &str) -> bool {
+    matches!(id, "pill_toggle" | "tab_today" | "tab_buddies") || id.starts_with("peer_select:")
+}
+
+fn update_cnt_hover(state: &mut OverlayWindowState, next: Option<String>) {
+    if state.hovered_plugin_target == next {
+        return;
+    }
+    state.hovered_plugin_target = next.clone();
+    if let Some(sender) = &state.plugin_interaction_sender {
+        let id = match next {
+            Some(target_id) => format!("hover:{target_id}"),
+            None => "hover_clear".to_owned(),
+        };
+        let _ = sender.try_send(OverlayPluginInteraction {
+            plugin: "com.bongocat.cnt".to_owned(),
+            id,
+        });
+    }
+}
+
 pub(crate) fn pump_window_messages() {
     let mut message = MSG::default();
     // SAFETY: message storage is valid for each synchronous call and dispatch
@@ -266,11 +289,71 @@ pub(crate) unsafe extern "system" fn window_proc(
     if !state.is_null() {
         // SAFETY: the state belongs to this HWND and remains live while it is dispatched.
         let state = unsafe { &mut *state };
-        if presses_left_button(message)
-            // SAFETY: the state and HWND belong to this message's owner thread.
-            && unsafe { handle_plugin_click(state, hwnd, message, lparam) }
+        if message == WM_SETCURSOR
+            && (lparam.0 & 0xffff) as u32 == HTCLIENT
+            && state
+                .hovered_plugin_target
+                .as_deref()
+                .is_some_and(is_cnt_clickable_id)
+            && let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) }
         {
-            return LRESULT(0);
+            unsafe { SetCursor(Some(cursor)) };
+            return LRESULT(1);
+        }
+        if state.drag.is_none() {
+            if message == WM_MOUSEMOVE {
+                if !state.tracking_mouse_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                        state.tracking_mouse_leave = true;
+                    }
+                }
+                let next = unsafe { plugin_target_at_message(state, hwnd, message, lparam) }
+                    .filter(|t| t.plugin == "com.bongocat.cnt")
+                    .map(|t| t.id);
+                update_cnt_hover(state, next);
+            } else if message == WM_NCMOUSEMOVE {
+                update_cnt_hover(state, None);
+            } else if message == WM_MOUSELEAVE_MSG {
+                state.tracking_mouse_leave = false;
+                update_cnt_hover(state, None);
+            } else if message == WM_MOUSEWHEEL {
+                let mut pt = POINT {
+                    x: (lparam.0 as u16 as i16) as i32,
+                    y: ((lparam.0 >> 16) as u16 as i16) as i32,
+                };
+                if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                    && let Some(target) = state
+                        .plugin_targets
+                        .interaction_at(pt.x as f32, pt.y as f32)
+                    && target.plugin == "com.bongocat.cnt"
+                    && target.id != "pill_toggle"
+                    && let Some(sender) = &state.plugin_interaction_sender
+                {
+                    let _ = sender.try_send(OverlayPluginInteraction {
+                        plugin: "com.bongocat.cnt".to_owned(),
+                        id: "panel_wheel".to_owned(),
+                    });
+                    return LRESULT(0);
+                }
+            }
+        }
+        if presses_left_button(message) {
+            // SAFETY: the state and HWND belong to this message's owner thread.
+            if unsafe { handle_plugin_click(state, hwnd, message, lparam) } {
+                return LRESULT(0);
+            }
+            if let Some(sender) = &state.plugin_interaction_sender {
+                let _ = sender.try_send(OverlayPluginInteraction {
+                    plugin: "com.bongocat.cnt".to_owned(),
+                    id: "outside_click".to_owned(),
+                });
+            }
         }
         // Right-clicking the capsule or any HUD widget never opens the cat's
         // settings context menu; right-clicking the capsule toggles its menu.
@@ -285,11 +368,11 @@ pub(crate) unsafe extern "system" fn window_proc(
             state.right_click_on_plugin_target = false;
             let target = unsafe { plugin_target_at_message(state, hwnd, message, lparam) };
             if started_on_target || target.is_some() {
-                if let Some(target) = target
+                if let Some(mut target) = target
                     && target.plugin == "com.bongocat.cnt"
-                    && target.id == "pill_toggle"
                     && let Some(sender) = &state.plugin_interaction_sender
                 {
+                    target.id = "panel_right_click".to_owned();
                     let _ = sender.try_send(target);
                 }
                 return LRESULT(0);

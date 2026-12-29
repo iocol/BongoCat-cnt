@@ -54,6 +54,8 @@ pub(crate) struct OverlayWindowState {
     pub(crate) sizing: WindowSizing,
     pub(crate) drag: Option<ResizeDrag>,
     pub(crate) right_click_on_plugin_target: bool,
+    pub(crate) hovered_plugin_target: Option<String>,
+    pub(crate) tracking_mouse_leave: bool,
     pub(crate) right_click_resize_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -145,6 +147,8 @@ impl OverlayWindow {
             sizing,
             drag: None,
             right_click_on_plugin_target: false,
+            hovered_plugin_target: None,
+            tracking_mouse_leave: false,
             right_click_resize_enabled: None,
         });
         let hwnd = unsafe {

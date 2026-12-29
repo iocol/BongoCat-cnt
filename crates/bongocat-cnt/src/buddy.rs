@@ -4,7 +4,7 @@ use native_tls::TlsConnector;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -228,6 +228,7 @@ struct InnerState {
     nickname: String,
     peers: HashMap<String, PeerInfo>,
     hidden_peers: HashSet<String>,
+    local_blocked: BTreeSet<String>,
     pending_reactions: VecDeque<BuddyReaction>,
     relationship: RelationshipSnapshot,
     outbound: VecDeque<OutboundCommand>,
@@ -244,8 +245,34 @@ pub struct BuddyState {
     stats: StatsState,
     identity: DeviceIdentity,
     config_path: PathBuf,
+    blocked_path: PathBuf,
     control: Mutex<WorkerControl>,
     generation: AtomicU64,
+}
+
+fn load_local_blocked(path: &Path) -> BTreeSet<String> {
+    let Ok(Some(raw)) = read_file_with_previous(path) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_slice::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn save_local_blocked(path: &Path, ids: &BTreeSet<String>) -> Result<(), String> {
+    let list: Vec<&String> = ids.iter().collect();
+    let encoded = serde_json::to_vec_pretty(&list)
+        .map_err(|error| format!("encode local blocklist: {error}"))?;
+    write_atomic_private(path, &encoded)
+}
+
+fn is_blocked_device(state: &InnerState, device_id: &str) -> bool {
+    state.hidden_peers.contains(device_id)
+        || state.local_blocked.contains(device_id)
+        || state.relationship.blocked.iter().any(|id| id == device_id)
 }
 
 impl BuddyState {
@@ -260,6 +287,13 @@ impl BuddyState {
 
         let identity = DeviceIdentity::load_or_create(&app_data.join("buddy-device.json"))?;
         let config_path = app_data.join("buddy-config.json");
+        let blocked_path = app_data.join("buddy-blocked.json");
+        let local_blocked = load_local_blocked(&blocked_path);
+        let initial_hidden: HashSet<String> = local_blocked.iter().cloned().collect();
+        let initial_rel = RelationshipSnapshot {
+            blocked: local_blocked.iter().cloned().collect(),
+            ..Default::default()
+        };
         let legacy_path = paths.legacy_store_dir.join("buddy.json");
         let persisted = load_persisted_config(&config_path, &legacy_path);
         let config = persisted.as_ref().map(|value| value.config.clone());
@@ -278,9 +312,10 @@ impl BuddyState {
                 client_id: None,
                 nickname,
                 peers: HashMap::new(),
-                hidden_peers: HashSet::new(),
+                hidden_peers: initial_hidden,
+                local_blocked,
                 pending_reactions: VecDeque::new(),
-                relationship: RelationshipSnapshot::default(),
+                relationship: initial_rel,
                 outbound: VecDeque::new(),
                 combo_tracker: SenderComboTracker::default(),
                 last_error: None,
@@ -288,6 +323,7 @@ impl BuddyState {
             stats,
             identity,
             config_path,
+            blocked_path,
             control: Mutex::new(WorkerControl {
                 cancel: Arc::new(AtomicBool::new(false)),
             }),
@@ -570,9 +606,12 @@ impl BuddyState {
             inner.client_id = None;
             inner.nickname = config.nickname.clone();
             inner.peers.clear();
-            inner.hidden_peers.clear();
+            inner.hidden_peers = inner.local_blocked.iter().cloned().collect();
             inner.pending_reactions.clear();
-            inner.relationship = RelationshipSnapshot::default();
+            inner.relationship = RelationshipSnapshot {
+                blocked: inner.local_blocked.iter().cloned().collect(),
+                ..Default::default()
+            };
             inner.outbound.clear();
             inner.combo_tracker.clear();
             inner.last_error = None;
@@ -668,6 +707,9 @@ impl BuddyState {
             return Err("不能给自己发送表情".into());
         }
         let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+        if is_blocked_device(&inner, &target) {
+            return Err("已屏蔽该设备，无法发送表情".into());
+        }
         if !inner.connected {
             return Err("尚未连接到好友服务器".into());
         }
@@ -734,40 +776,60 @@ impl BuddyState {
         if target == self.identity.device_id {
             return Err("不能拉黑自己的设备".into());
         }
-        let peers = {
+        let (peers, relationship, blocked_snapshot) = {
             let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
-            if !inner.connected {
-                return Err("尚未连接到好友服务器".into());
-            }
-            if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
-                inner.outbound.pop_front();
-            }
-            inner
-                .outbound
-                .push_back(OutboundCommand::BlockDevice {
-                    device_id: target.clone(),
-                });
             inner.hidden_peers.insert(target.clone());
+            inner.local_blocked.insert(target.clone());
+            if !inner.relationship.blocked.contains(&target) {
+                inner.relationship.blocked.push(target.clone());
+            }
             inner.peers.remove(&target);
-            make_status(&inner).peers
+            inner
+                .pending_reactions
+                .retain(|reaction| reaction.from_client_id != target);
+            inner.outbound.retain(|cmd| {
+                !matches!(cmd, OutboundCommand::Reaction { to_client_id, .. } if to_client_id == &target)
+            });
+            if inner.connected {
+                if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+                    inner.outbound.pop_front();
+                }
+                inner
+                    .outbound
+                    .push_back(OutboundCommand::BlockDevice {
+                        device_id: target.clone(),
+                    });
+            }
+            (
+                make_status(&inner).peers,
+                inner.relationship.clone(),
+                inner.local_blocked.clone(),
+            )
         };
+        let _ = save_local_blocked(&self.blocked_path, &blocked_snapshot);
         sink(CntEvent::BuddyPeers(peers));
+        sink(CntEvent::BuddyRelationship(relationship));
         Ok(())
     }
 
     pub fn unblock_device(&self, device_id: String) -> Result<(), String> {
         let target = validate_target_id(&device_id)?;
-        let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
-        if !inner.connected {
-            return Err("尚未连接到好友服务器".into());
-        }
-        inner.hidden_peers.remove(&target);
-        if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
-            inner.outbound.pop_front();
-        }
-        inner
-            .outbound
-            .push_back(OutboundCommand::UnblockDevice { device_id: target });
+        let blocked_snapshot = {
+            let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+            inner.hidden_peers.remove(&target);
+            inner.local_blocked.remove(&target);
+            inner.relationship.blocked.retain(|id| id != &target);
+            if inner.connected {
+                if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+                    inner.outbound.pop_front();
+                }
+                inner
+                    .outbound
+                    .push_back(OutboundCommand::UnblockDevice { device_id: target });
+            }
+            inner.local_blocked.clone()
+        };
+        let _ = save_local_blocked(&self.blocked_path, &blocked_snapshot);
         Ok(())
     }
 
@@ -1288,7 +1350,7 @@ fn handle_server_message(
                     else {
                         continue;
                     };
-                    if state.hidden_peers.contains(client_id)
+                    if is_blocked_device(&state, client_id)
                         || state.client_id.as_deref() == Some(client_id)
                     {
                         continue;
@@ -1349,7 +1411,7 @@ fn handle_server_message(
                 if state.generation != generation {
                     return;
                 }
-                if state.hidden_peers.contains(client_id)
+                if is_blocked_device(&state, client_id)
                     || state.client_id.as_deref() == Some(client_id)
                 {
                     return;
@@ -1427,7 +1489,7 @@ fn handle_server_message(
                 if state.generation != generation {
                     return false;
                 }
-                if state.hidden_peers.contains(from_client_id) {
+                if is_blocked_device(&state, from_client_id) {
                     return false;
                 }
                 if state.pending_reactions.len() >= MAX_PENDING_REACTIONS {
@@ -1455,21 +1517,47 @@ fn handle_server_message(
                     })
                     .unwrap_or_default()
             };
-            let snapshot = RelationshipSnapshot {
+            let mut snapshot = RelationshipSnapshot {
                 friends: parse_list("friends"),
                 incoming_invites: parse_list("incomingInvites"),
                 outgoing_invites: parse_list("outgoingInvites"),
                 blocked: parse_list("blocked"),
             };
-            let updated = inner.lock().ok().is_some_and(|mut state| {
+            let result = inner.lock().ok().and_then(|mut state| {
                 if state.generation != generation {
-                    return false;
+                    return None;
+                }
+                for id in &snapshot.blocked {
+                    state.hidden_peers.insert(id.clone());
+                }
+                let local_ids: Vec<String> = state.local_blocked.iter().cloned().collect();
+                for id in local_ids {
+                    if !snapshot.blocked.contains(&id) {
+                        snapshot.blocked.push(id.clone());
+                    }
+                    state.hidden_peers.insert(id);
                 }
                 state.relationship = snapshot.clone();
-                true
+                let before_peers = state.peers.len();
+                let blocked_set: HashSet<String> = snapshot
+                    .blocked
+                    .iter()
+                    .chain(state.local_blocked.iter())
+                    .cloned()
+                    .collect();
+                state.peers.retain(|id, _| !blocked_set.contains(id));
+                state
+                    .pending_reactions
+                    .retain(|r| !blocked_set.contains(&r.from_client_id));
+                let peers_changed = state.peers.len() != before_peers;
+                let updated_peers = peers_changed.then(|| make_status(&state).peers);
+                Some((snapshot, updated_peers))
             });
-            if updated {
-                sink(CntEvent::BuddyRelationship(snapshot));
+            if let Some((merged_snapshot, updated_peers)) = result {
+                if let Some(peers) = updated_peers {
+                    sink(CntEvent::BuddyPeers(peers));
+                }
+                sink(CntEvent::BuddyRelationship(merged_snapshot));
             }
         }
         Some("reaction_ack" | "relationship_ack") => {
@@ -2049,6 +2137,85 @@ mod tests {
         assert_eq!(status_after.peers.len(), 1);
         assert!(!status_after.peers[0].online);
         assert!(now_secs().saturating_sub(status_after.peers[0].last_seen_at) <= 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_device_enforces_and_persists_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "bongo-buddy-block-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = CntPaths {
+            data_dir: dir.clone(),
+            stats_db: dir.join("stats.sqlite3"),
+            stats_backup_dir: dir.join("backup"),
+            legacy_store_dir: dir.join("legacy"),
+            legacy_stats_json: dir.join("legacy").join("stats.json"),
+            emojis_json: dir.join("emojis.json"),
+        };
+        let sink = crate::events::noop_sink();
+        let stats = StatsState::initialize(&paths, sink.clone()).unwrap();
+        let buddy = BuddyState::initialize(&paths, stats.clone(), sink.clone()).unwrap();
+
+        let join_msg = serde_json::json!({
+            "type": "peers_update",
+            "peers": [{
+                "deviceId": "peer-bad",
+                "nickname": "Spammer",
+                "today": {"key_presses": 10, "mouse_clicks": 5, "active_sec": 60},
+                "lastSeenAt": 1,
+            }]
+        })
+        .to_string();
+        handle_server_message(&sink, &buddy.inner, 0, &join_msg);
+        let react_msg = serde_json::json!({
+            "type": "reaction",
+            "from_client_id": "peer-bad",
+            "from_nickname": "Spammer",
+            "emoji": "😂",
+        })
+        .to_string();
+        handle_server_message(&sink, &buddy.inner, 0, &react_msg);
+        assert_eq!(buddy.get_status().unwrap().peers.len(), 1);
+
+        buddy.block_device(&sink, "peer-bad".into()).unwrap();
+        assert!(buddy.get_status().unwrap().peers.is_empty());
+        assert!(buddy.relationship().blocked.contains(&"peer-bad".to_string()));
+        assert!(buddy.take_reactions().unwrap().is_empty());
+        assert!(buddy.send_reaction("peer-bad".into(), "👍".into()).is_err());
+
+        // Inbound reaction from blocked peer must be silently dropped.
+        handle_server_message(&sink, &buddy.inner, 0, &react_msg);
+        assert!(buddy.take_reactions().unwrap().is_empty());
+
+        // Even an older server friends_update omitting peer-bad cannot un-block it locally.
+        let stale_rel = serde_json::json!({
+            "type": "friends_update",
+            "relationship": {
+                "friends": [],
+                "incomingInvites": [],
+                "outgoingInvites": [],
+                "blocked": [],
+            }
+        })
+        .to_string();
+        handle_server_message(&sink, &buddy.inner, 0, &stale_rel);
+        assert!(buddy.relationship().blocked.contains(&"peer-bad".to_string()));
+
+        // Persistence across restart.
+        let buddy2 = BuddyState::initialize(&paths, stats, sink.clone()).unwrap();
+        assert!(buddy2.relationship().blocked.contains(&"peer-bad".to_string()));
+        assert!(buddy2.send_reaction("peer-bad".into(), "👍".into()).is_err());
+
+        // Unblock clears local persistence and relationship list.
+        buddy2.unblock_device("peer-bad".into()).unwrap();
+        assert!(!buddy2.relationship().blocked.contains(&"peer-bad".to_string()));
+        let persisted = load_local_blocked(&dir.join("buddy-blocked.json"));
+        assert!(!persisted.contains("peer-bad"));
 
         let _ = fs::remove_dir_all(&dir);
     }

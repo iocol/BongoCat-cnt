@@ -17,6 +17,7 @@ use bongocat_cnt::{
 use bongocat_plugin_hud::{HudFont, HudLayer, HudRect, HudTarget, HudViewport};
 
 const CORNER_MARGIN: f32 = 4.0;
+const PILL_HEIGHT_BASE: f32 = 18.5;
 const PILL_FONT_SIZE: f32 = 10.5;
 const DETAIL_FONT_SIZE: f32 = 9.5;
 const BUBBLE_EMOJI_SIZE: f32 = 13.0;
@@ -24,6 +25,130 @@ const BUBBLE_TEXT_SIZE: f32 = 10.5;
 const BUBBLE_BADGE_SIZE: f32 = 9.5;
 const CARD_SHUFFLE_ENTER_SECS: f32 = 0.38;
 const CARD_SHUFFLE_EXIT_SECS: f32 = 0.42;
+
+/// Scales the pill, details panel, and emoji tray proportionally to the cat window size.
+pub(crate) fn hud_ui_scale(logical_w: f32, logical_h: f32) -> f32 {
+    (logical_w / 280.0).min(logical_h / 168.0).clamp(0.48, 1.25)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DetailsLayout {
+    margin: f32,
+    gap: f32,
+    pad_x: f32,
+    pad_y: f32,
+    tab_bar_h: f32,
+    tab_gap: f32,
+    width: f32,
+    height: f32,
+    visible_peers: usize,
+    online_total: usize,
+    is_buddies: bool,
+    peer_row_h: f32,
+    peer_gap: f32,
+}
+
+fn compute_details_layout(
+    scene: &CntHudScene<'_>,
+    logical_w: f32,
+    logical_h: f32,
+    ui_s: f32,
+) -> Option<DetailsLayout> {
+    if !scene.summary.display.visible || !scene.details_open {
+        return None;
+    }
+    let margin = (CORNER_MARGIN * ui_s).max(2.0);
+    let gap = (3.0 * ui_s).max(2.0);
+    let pill_h = PILL_HEIGHT_BASE * ui_s;
+    let max_details_h = (logical_h - margin * 2.0 - pill_h - gap).max(0.0);
+    let is_buddies = scene.details_page % 2 == 1;
+    let pad_x = 7.5 * ui_s;
+    let pad_y = 5.0 * ui_s;
+    let tab_bar_h = 14.5 * ui_s;
+    let tab_gap = 3.5 * ui_s;
+    let header_h = tab_bar_h + tab_gap;
+    let max_w = (logical_w - margin * 2.0).max(60.0 * ui_s);
+    let online_all = scene.peers.iter().filter(|p| p.online).count();
+    let online_total = online_all.min(3);
+
+    if is_buddies {
+        let peer_row_h = 24.5 * ui_s;
+        let peer_gap = 2.5 * ui_s;
+        if online_total == 0 {
+            let empty_h = pad_y * 2.0 + header_h + 13.0 * ui_s;
+            if empty_h > max_details_h {
+                return None;
+            }
+            return Some(DetailsLayout {
+                margin,
+                gap,
+                pad_x,
+                pad_y,
+                tab_bar_h,
+                tab_gap,
+                width: (116.0 * ui_s).min(max_w),
+                height: empty_h,
+                visible_peers: 0,
+                online_total: online_all,
+                is_buddies: true,
+                peer_row_h,
+                peer_gap,
+            });
+        }
+        let fit = ((max_details_h - pad_y * 2.0 - header_h + peer_gap) / (peer_row_h + peer_gap))
+            .floor()
+            .clamp(0.0, online_total as f32) as usize;
+        if fit == 0 {
+            return None;
+        }
+        let height =
+            pad_y * 2.0 + header_h + fit as f32 * peer_row_h + (fit.saturating_sub(1)) as f32 * peer_gap;
+        Some(DetailsLayout {
+            margin,
+            gap,
+            pad_x,
+            pad_y,
+            tab_bar_h,
+            tab_gap,
+            width: (136.0 * ui_s).min(max_w),
+            height,
+            visible_peers: fit,
+            online_total: online_all,
+            is_buddies: true,
+            peer_row_h,
+            peer_gap,
+        })
+    } else {
+        // Exact v1.1.5 Page 0 `.stats-detail` sections beneath the compact segmented tab bar.
+        let title_h = 12.0 * ui_s;
+        let row_h = 11.5 * ui_s;
+        let section_gap = 3.0 * ui_s;
+        let body_h = if scene.is_gamepad {
+            title_h + row_h * 2.0 + section_gap + title_h + row_h
+        } else {
+            title_h + row_h + section_gap + title_h + row_h * 2.0
+        };
+        let height = pad_y * 2.0 + header_h + body_h;
+        if height > max_details_h {
+            return None;
+        }
+        Some(DetailsLayout {
+            margin,
+            gap,
+            pad_x: 8.0 * ui_s,
+            pad_y,
+            tab_bar_h,
+            tab_gap,
+            width: (126.0 * ui_s).min(max_w),
+            height,
+            visible_peers: 0,
+            online_total: online_all,
+            is_buddies: false,
+            peer_row_h: row_h,
+            peer_gap: section_gap,
+        })
+    }
+}
 
 pub(crate) struct CntHudBubble<'a> {
     pub(crate) nickname: &'a str,
@@ -57,6 +182,7 @@ pub(crate) struct CntHudScene<'a> {
     pub(crate) details_open: bool,
     pub(crate) details_page: u8,
     pub(crate) emoji_bar_peer: Option<&'a str>,
+    pub(crate) hovered_target: Option<&'a str>,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
     pub(crate) floating_emojis: &'a [FloatingEmojiView<'a>],
 }
@@ -82,32 +208,18 @@ pub(crate) fn render_cnt_hud(
     let scale = viewport.scale;
     let logical_w = (viewport.width as f32 / scale).max(1.0);
     let logical_h = (viewport.height as f32 / scale).max(1.0);
+    let ui_s = hud_ui_scale(logical_w, logical_h);
 
     let mut parts: Vec<RenderedPart> = Vec::with_capacity(3);
     let show_pill = scene.summary.display.visible;
     let online_count = scene.peers.iter().filter(|p| p.online).count();
 
     if show_pill || scene.bubble.is_some() {
-        // Match `1.1.5` layout: pill ALWAYS sits above the buddy/details card!
-        // For bottom corners with details open, lift the pill so the card sits flush at bottom:4px.
-        let details_gap = 3.0_f32;
-        let details_h_estimate = if show_pill && scene.details_open {
-            let is_buddies = scene.details_page % 2 == 1;
-            let online_n = scene.peers.iter().filter(|p| p.online).count().min(3);
-            if is_buddies && online_n > 0 {
-                online_n as f32 * 31.0 + (online_n.saturating_sub(1)) as f32 * 3.0
-            } else {
-                let rows_count = if is_buddies { 1 } else { 3 };
-                5.0 * 2.0 + rows_count as f32 * 14.5 + 4.0 + 17.0
-            }
-        } else {
-            0.0
-        };
-        let bottom_offset = if show_pill && scene.details_open {
-            details_h_estimate + details_gap
-        } else {
-            0.0
-        };
+        let details_layout = compute_details_layout(scene, logical_w, logical_h, ui_s);
+        let bottom_offset = details_layout
+            .as_ref()
+            .map_or(0.0, |layout| layout.height + layout.gap);
+        let pill_hovered = scene.hovered_target == Some("pill_toggle");
         let (pill_parts, pill_rect) = render_pill_deck(
             font,
             viewport,
@@ -116,13 +228,14 @@ pub(crate) fn render_cnt_hud(
             scene.is_gamepad,
             online_count,
             show_pill,
+            pill_hovered,
             scene.bubble.as_ref(),
             logical_w,
             logical_h,
+            ui_s,
             bottom_offset,
         );
-        if show_pill
-            && scene.details_open
+        if let Some(layout) = details_layout
             && let Some(detail_part) = render_details(
                 font,
                 viewport,
@@ -131,6 +244,8 @@ pub(crate) fn render_cnt_hud(
                 pill_rect,
                 logical_w,
                 logical_h,
+                ui_s,
+                layout,
             )
         {
             parts.push(detail_part);
@@ -194,12 +309,14 @@ fn render_pill_deck(
     is_gamepad: bool,
     online_count: usize,
     show_pill: bool,
+    pill_hovered: bool,
     bubble: Option<&CntHudBubble<'_>>,
     logical_w: f32,
     logical_h: f32,
+    ui_s: f32,
     bottom_offset: f32,
 ) -> (Vec<RenderedPart>, HudRect) {
-    let scale = viewport.scale;
+    let draw_scale = viewport.scale * ui_s;
     let (mut stats_part, stats_rect) = render_pill(
         font,
         viewport,
@@ -207,8 +324,10 @@ fn render_pill_deck(
         summary,
         is_gamepad,
         online_count,
+        pill_hovered,
         logical_w,
         logical_h,
+        ui_s,
         bottom_offset,
     );
 
@@ -221,9 +340,11 @@ fn render_pill_deck(
         viewport,
         plugin_id,
         summary,
+        pill_hovered,
         bubble,
         logical_w,
         logical_h,
+        ui_s,
         bottom_offset,
     );
 
@@ -311,8 +432,8 @@ fn render_pill_deck(
             part.height = new_h;
             part.pixels = scaled;
         }
-        part.origin_x += pose.dx * scale;
-        part.origin_y += pose.dy * scale;
+        part.origin_x += pose.dx * draw_scale;
+        part.origin_y += pose.dy * draw_scale;
     };
 
     let mut out = Vec::with_capacity(2);
@@ -389,18 +510,22 @@ fn render_reaction_pill(
     viewport: HudViewport,
     plugin_id: &str,
     summary: &StatsSummary,
+    pill_hovered: bool,
     bubble: &CntHudBubble<'_>,
     logical_w: f32,
     logical_h: f32,
+    ui_s: f32,
     bottom_offset: f32,
 ) -> (RenderedPart, HudRect) {
     let scale = viewport.scale;
-    let color_emoji = color_emoji_bitmap(bubble.emoji, 13.5 * scale);
+    let draw_scale = scale * ui_s;
+    let margin = (CORNER_MARGIN * ui_s).max(2.0);
+    let color_emoji = color_emoji_bitmap(bubble.emoji, 13.5 * draw_scale);
     let emoji_text = sanitize_bubble_emoji(bubble.emoji, font);
     let nick_text = truncate_chars(bubble.nickname, 8);
-    let emoji_px = BUBBLE_EMOJI_SIZE * scale;
-    let text_px = BUBBLE_TEXT_SIZE * scale;
-    let badge_px = BUBBLE_BADGE_SIZE * scale;
+    let emoji_px = BUBBLE_EMOJI_SIZE * draw_scale;
+    let text_px = BUBBLE_TEXT_SIZE * draw_scale;
+    let badge_px = BUBBLE_BADGE_SIZE * draw_scale;
 
     let emoji_w = if let Some((ew, _, _)) = &color_emoji {
         *ew as f32 / scale
@@ -419,27 +544,30 @@ fn render_reaction_pill(
     } else {
         0.0
     };
-    let badge_w = if has_badge { badge_text_w + 8.0 } else { 0.0 };
-    let badge_h = 13.0;
+    let badge_w = if has_badge {
+        badge_text_w + 8.0 * ui_s
+    } else {
+        0.0
+    };
+    let badge_h = 13.0 * ui_s;
 
-    let pad_x = 6.5;
-    let pill_h = 18.5;
-    let inner_w = emoji_w + 3.5 + nick_w + if has_badge { 4.5 + badge_w } else { 0.0 };
-    let pill_w = (inner_w + pad_x * 2.0)
-        .max(54.0)
-        .min((logical_w - 8.0).max(54.0));
+    let pad_x = 6.5 * ui_s;
+    let pill_h = PILL_HEIGHT_BASE * ui_s;
+    let inner_w = emoji_w + 3.5 * ui_s + nick_w + if has_badge { 4.5 * ui_s + badge_w } else { 0.0 };
+    let max_pill_w = (logical_w - margin * 2.0).max(36.0 * ui_s);
+    let pill_w = (inner_w + pad_x * 2.0).max(50.0 * ui_s).min(max_pill_w);
 
     let pos = summary.display.position.as_str();
     let x = match pos {
-        "top-right" | "bottom-right" => (logical_w - pill_w - CORNER_MARGIN).max(2.0),
-        _ => CORNER_MARGIN,
+        "top-right" | "bottom-right" => (logical_w - pill_w - margin).max(2.0),
+        _ => margin,
     };
     let y = match pos {
-        "top-left" | "top-right" => CORNER_MARGIN,
-        _ => (logical_h - pill_h - CORNER_MARGIN - bottom_offset).max(2.0),
+        "top-left" | "top-right" => margin,
+        _ => (logical_h - pill_h - margin - bottom_offset).max(margin),
     };
 
-    let border_pad = 2.0;
+    let border_pad = 2.0 * ui_s;
     let bmp_w = ((pill_w + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
     let bmp_h = ((pill_h + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
     let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
@@ -451,12 +579,22 @@ fn render_reaction_pill(
         pill_h * scale,
     );
     let radius = pill_rect.height * 0.5;
-    canvas.fill_rounded_rect(pill_rect, radius, [0.06, 0.07, 0.09, 0.80]);
-    canvas.stroke_rainbow_pill(pill_rect, radius, (1.4 * scale).max(1.0), 0.94);
+    let fill = if pill_hovered {
+        [0.14, 0.16, 0.20, 0.90]
+    } else {
+        [0.06, 0.07, 0.09, 0.80]
+    };
+    canvas.fill_rounded_rect(pill_rect, radius, fill);
+    canvas.stroke_rainbow_pill(
+        pill_rect,
+        radius,
+        ((if pill_hovered { 1.7 } else { 1.4 }) * draw_scale).max(1.0),
+        if pill_hovered { 1.0 } else { 0.94 },
+    );
 
     let beat_t = (bubble.beat_age_secs / 0.24).clamp(0.0, 1.0);
     let emoji_hop = if bubble.beat_age_secs < 0.24 {
-        -2.2 * (std::f32::consts::PI * beat_t).sin()
+        -2.2 * ui_s * (std::f32::consts::PI * beat_t).sin()
     } else {
         0.0
     };
@@ -477,7 +615,7 @@ fn render_reaction_pill(
             [rgb[0], rgb[1], rgb[2], 0.98],
         );
     }
-    pen_x += emoji_w + 3.5;
+    pen_x += emoji_w + 3.5 * ui_s;
 
     canvas.draw_text_centered(
         font,
@@ -490,7 +628,7 @@ fn render_reaction_pill(
     pen_x += nick_w;
 
     if has_badge {
-        pen_x += 4.5;
+        pen_x += 4.5 * ui_s;
         let pulse = bubble.beat_age_secs < 0.22;
         let bh = badge_h * scale;
         let badge_rect = HudRect::new(pen_x * scale, center_y - bh * 0.5, badge_w * scale, bh);
@@ -526,6 +664,7 @@ fn render_reaction_pill(
     };
     (part, logical_rect)
 }
+#[allow(clippy::too_many_arguments)]
 fn render_pill(
     font: &HudFont,
     viewport: HudViewport,
@@ -533,11 +672,15 @@ fn render_pill(
     summary: &StatsSummary,
     is_gamepad: bool,
     online_count: usize,
+    pill_hovered: bool,
     logical_w: f32,
     logical_h: f32,
+    ui_s: f32,
     bottom_offset: f32,
 ) -> (RenderedPart, HudRect) {
     let scale = viewport.scale;
+    let draw_scale = scale * ui_s;
+    let margin = (CORNER_MARGIN * ui_s).max(2.0);
     let left_text = if is_gamepad {
         format_number(summary.today_gamepad_presses)
     } else {
@@ -549,32 +692,43 @@ fn render_pill(
         format_number(summary.today_mouse_clicks)
     };
 
-    let font_px = PILL_FONT_SIZE * scale;
-    let left_icon_w = if is_gamepad { 11.5 } else { 11.0 };
-    let right_icon_w = if is_gamepad { 9.0 } else { 7.5 };
+    let font_px = PILL_FONT_SIZE * draw_scale;
+    let left_icon_w = if is_gamepad { 11.5 * ui_s } else { 11.0 * ui_s };
+    let right_icon_w = if is_gamepad { 9.0 * ui_s } else { 7.5 * ui_s };
     let left_text_w = font.measure_text(&left_text, font_px) / scale;
     let right_text_w = font.measure_text(&right_text, font_px) / scale;
-    let online_dot_space = if online_count > 0 { 7.0 } else { 0.0 };
+    let online_dot_space = if online_count > 0 { 7.0 * ui_s } else { 0.0 };
 
-    let pad_x = 6.5;
-    let pill_h = 18.5;
-    let inner_gap = 2.5;
-    let pair_gap = 6.0;
-    let content_w =
-        left_icon_w + inner_gap + left_text_w + pair_gap + right_icon_w + inner_gap + right_text_w + online_dot_space;
-    let pill_w = (content_w + pad_x * 2.0).max(48.0).min((logical_w - 8.0).max(48.0));
+    let pad_x = 6.5 * ui_s;
+    let pill_h = PILL_HEIGHT_BASE * ui_s;
+    let inner_gap = 2.5 * ui_s;
+    let pair_gap = 6.0 * ui_s;
+    let content_w = left_icon_w
+        + inner_gap
+        + left_text_w
+        + pair_gap
+        + right_icon_w
+        + inner_gap
+        + right_text_w
+        + online_dot_space;
+    let max_pill_w = (logical_w - margin * 2.0).max(36.0 * ui_s);
+    let pill_w = (content_w + pad_x * 2.0).max(46.0 * ui_s).min(max_pill_w);
 
     let pos = summary.display.position.as_str();
     let x = match pos {
-        "top-right" | "bottom-right" => (logical_w - pill_w - CORNER_MARGIN).max(2.0),
-        _ => CORNER_MARGIN,
+        "top-right" | "bottom-right" => (logical_w - pill_w - margin).max(2.0),
+        _ => margin,
     };
     let y = match pos {
-        "top-left" | "top-right" => CORNER_MARGIN,
-        _ => (logical_h - pill_h - CORNER_MARGIN - bottom_offset).max(2.0),
+        "top-left" | "top-right" => margin,
+        _ => (logical_h - pill_h - margin - bottom_offset).max(margin),
     };
 
-    let border_pad = if online_count > 0 { 2.0 } else { 1.0 };
+    let border_pad = if online_count > 0 {
+        2.0 * ui_s
+    } else {
+        1.0 * ui_s
+    };
     let bmp_w = ((pill_w + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
     let bmp_h = ((pill_h + border_pad * 2.0) * scale).ceil().max(1.0) as u32;
     let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
@@ -587,16 +741,33 @@ fn render_pill(
     );
     let radius = pill_rect.height * 0.5;
 
-    // Smoky translucent fill matching friend's compact stat-pill.
-    canvas.fill_rounded_rect(pill_rect, radius, [0.06, 0.07, 0.09, 0.52]);
+    // Smoky translucent fill matching friend's compact stat-pill, with clear hover feedback.
+    canvas.fill_rounded_rect(
+        pill_rect,
+        radius,
+        if pill_hovered {
+            [0.16, 0.18, 0.22, 0.78]
+        } else {
+            [0.06, 0.07, 0.09, 0.56]
+        },
+    );
     if online_count > 0 {
-        canvas.stroke_rainbow_pill(pill_rect, radius, (1.4 * scale).max(1.0), 0.92);
+        canvas.stroke_rainbow_pill(
+            pill_rect,
+            radius,
+            ((if pill_hovered { 1.65 } else { 1.35 }) * draw_scale).max(1.0),
+            if pill_hovered { 1.0 } else { 0.92 },
+        );
     } else {
         canvas.stroke_rounded_rect(
             pill_rect,
             radius,
-            [1.0, 1.0, 1.0, 0.16],
-            (0.9 * scale).max(1.0),
+            if pill_hovered {
+                [1.0, 1.0, 1.0, 0.52]
+            } else {
+                [1.0, 1.0, 1.0, 0.16]
+            },
+            ((if pill_hovered { 1.15 } else { 0.9 }) * draw_scale).max(1.0),
         );
     }
 
@@ -606,18 +777,18 @@ fn render_pill(
     let center_y = border_pad + pill_h * 0.5;
 
     if is_gamepad {
-        canvas.draw_gamepad_icon(pen_x * scale, center_y * scale, scale, icon_color);
+        canvas.draw_gamepad_icon(pen_x * scale, center_y * scale, draw_scale, icon_color);
     } else {
-        canvas.draw_keyboard_icon(pen_x * scale, center_y * scale, scale, icon_color);
+        canvas.draw_keyboard_icon(pen_x * scale, center_y * scale, draw_scale, icon_color);
     }
     pen_x += left_icon_w + inner_gap;
     canvas.draw_text_centered(font, &left_text, pen_x * scale, center_y * scale, font_px, text_color);
     pen_x += left_text_w + pair_gap;
 
     if is_gamepad {
-        canvas.draw_stick_icon(pen_x * scale, center_y * scale, scale, icon_color);
+        canvas.draw_stick_icon(pen_x * scale, center_y * scale, draw_scale, icon_color);
     } else {
-        canvas.draw_mouse_icon(pen_x * scale, center_y * scale, scale, icon_color);
+        canvas.draw_mouse_icon(pen_x * scale, center_y * scale, draw_scale, icon_color);
     }
     pen_x += right_icon_w + inner_gap;
     canvas.draw_text_centered(font, &right_text, pen_x * scale, center_y * scale, font_px, text_color);
@@ -625,9 +796,9 @@ fn render_pill(
 
     if online_count > 0 {
         canvas.fill_circle(
-            (pen_x + 4.5) * scale,
+            (pen_x + 4.5 * ui_s) * scale,
             center_y * scale,
-            2.2 * scale,
+            (2.1 * draw_scale).max(1.1),
             [0.36, 0.90, 0.69, 0.95],
         );
     }
@@ -649,6 +820,7 @@ fn render_pill(
     (part, logical_rect)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_details(
     font: &HudFont,
     viewport: HudViewport,
@@ -657,256 +829,419 @@ fn render_details(
     pill_rect: HudRect,
     logical_w: f32,
     logical_h: f32,
+    ui_s: f32,
+    layout: DetailsLayout,
 ) -> Option<RenderedPart> {
     let scale = viewport.scale;
-    let font_px = DETAIL_FONT_SIZE * scale;
-    let is_buddies = scene.details_page % 2 == 1;
-    let pad_x = 7.0;
-    let pad_y = 5.0;
-
-    let mut online: Vec<&PeerInfo> = scene.peers.iter().filter(|p| p.online).collect();
-    online.sort_by(|a, b| {
-        (b.today.key_presses + b.today.mouse_clicks)
-            .cmp(&(a.today.key_presses + a.today.mouse_clicks))
-    });
-    online.truncate(3);
-
-    if is_buddies && !online.is_empty() {
-        // Match friend's `1.1.5` layout: sleek 2-line medal buddy cards directly BELOW the pill.
-        // The emoji tray itself renders in its own native layered window directly below the cat!
-        let card_row_h = 31.0;
-        let row_gap = 3.0;
-        let card_w = 138.0_f32.min((logical_w - 8.0).max(96.0));
-        let cards_h =
-            online.len() as f32 * card_row_h + (online.len().saturating_sub(1)) as f32 * row_gap;
-
-        let total_w = card_w;
-        let total_h = cards_h;
-
-        let pos = scene.summary.display.position.as_str();
-        let x = match pos {
-            "top-right" | "bottom-right" => (pill_rect.right() - total_w).max(CORNER_MARGIN),
-            _ => pill_rect
-                .x
-                .min((logical_w - total_w - CORNER_MARGIN).max(CORNER_MARGIN)),
-        };
-        let y = (pill_rect.bottom() + 3.0).min((logical_h - total_h - CORNER_MARGIN).max(4.0));
-
-        let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
-        let bmp_h = (total_h * scale).ceil().max(1.0) as u32;
-        let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
-        let mut targets = Vec::new();
-
-        let medal_colors: [[f32; 4]; 3] = [
-            [0.96, 0.72, 0.19, 0.98], // gold
-            [0.75, 0.78, 0.83, 0.98], // silver
-            [0.80, 0.50, 0.29, 0.98], // bronze
-        ];
-        let gold_text = [0.97, 0.84, 0.38, 0.98];
-        let white_text = [1.0, 1.0, 1.0, 0.93];
-        let muted_icon = [1.0, 1.0, 1.0, 0.82];
-
-        for (idx, peer) in online.iter().enumerate() {
-            let cy_top = idx as f32 * (card_row_h + row_gap);
-            let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
-            let r = HudRect::new(0.0, cy_top * scale, card_w * scale, card_row_h * scale);
-            let fill_color = if is_selected {
-                [0.22, 0.17, 0.07, 0.86]
-            } else {
-                [0.10, 0.11, 0.14, 0.72]
-            };
-            canvas.fill_rounded_rect(r, 8.0 * scale, fill_color);
-            let (border_color, border_w) = if is_selected {
-                ([1.0, 0.80, 0.28, 0.96], (1.6 * scale).max(1.5))
-            } else {
-                ([1.0, 1.0, 1.0, 0.16], scale)
-            };
-            canvas.stroke_rounded_rect(r, 8.0 * scale, border_color, border_w);
-
-            // Line 1: Medal badge + nickname + clock icon + active time
-            let line1_y = (cy_top + 9.5) * scale;
-            let medal_cx = 11.5 * scale;
-            canvas.fill_circle(medal_cx, line1_y, 5.2 * scale, medal_colors[idx.min(2)]);
-            let rank = format!("{}", idx + 1);
-            let rw = font.measure_text(&rank, 7.5 * scale);
-            canvas.draw_text_centered(
-                font,
-                &rank,
-                medal_cx - rw * 0.5,
-                line1_y,
-                7.5 * scale,
-                [0.14, 0.12, 0.08, 0.98],
-            );
-
-            let name = truncate_chars(&peer.nickname, 6);
-            canvas.draw_text_centered(font, &name, 19.5 * scale, line1_y, 9.5 * scale, gold_text);
-
-            let time_text = format_time(peer.today.active_sec);
-            let tw = font.measure_text(&time_text, 9.0 * scale);
-            let time_x = (card_w - 7.5) * scale - tw;
-            canvas.draw_text_centered(font, &time_text, time_x, line1_y, 9.0 * scale, white_text);
-            canvas.draw_clock_icon(time_x - 10.5 * scale, line1_y, scale, muted_icon);
-
-            // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks
-            let line2_y = (cy_top + 22.0) * scale;
-            let mut pen_x = 8.0;
-            canvas.draw_keyboard_icon(pen_x * scale, line2_y, scale * 0.9, muted_icon);
-            pen_x += 12.5;
-            let k_text = format_number(peer.today.key_presses);
-            canvas.draw_text_centered(font, &k_text, pen_x * scale, line2_y, 9.5 * scale, white_text);
-            pen_x += font.measure_text(&k_text, 9.5 * scale) / scale + 8.0;
-            canvas.draw_mouse_icon(pen_x * scale, line2_y, scale * 0.85, muted_icon);
-            pen_x += 8.8;
-            let m_text = format_number(peer.today.mouse_clicks);
-            canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, 9.5 * scale, white_text);
-
-            if is_selected {
-                let badge_w = 15.0 * scale;
-                let badge_h = 11.5 * scale;
-                let bx = (card_w - 6.0) * scale - badge_w;
-                let by = line2_y - badge_h * 0.5;
-                canvas.fill_rounded_rect(
-                    HudRect::new(bx, by, badge_w, badge_h),
-                    4.0 * scale,
-                    [1.0, 0.78, 0.24, 0.95],
-                );
-                let bw = font.measure_text("发", 8.0 * scale);
-                canvas.draw_text_centered(
-                    font,
-                    "发",
-                    bx + (badge_w - bw) * 0.5,
-                    line2_y,
-                    8.0 * scale,
-                    [0.12, 0.10, 0.06, 0.98],
-                );
-            }
-
-            targets.push(HudTarget {
-                plugin: plugin_id.to_owned(),
-                id: format!("peer_select:{}", peer.client_id),
-                rect: HudRect::new(x * scale, (y + cy_top) * scale, card_w * scale, card_row_h * scale),
-            });
-        }
-
-        return Some(RenderedPart {
-            origin_x: x * scale,
-            origin_y: y * scale,
-            width: bmp_w,
-            height: bmp_h,
-            pixels: canvas.pixels,
-            targets,
-        });
-    }
-
-    let row_h = 14.5;
-    let btn_h = 17.0;
-    let (rows_count, content_w): (usize, f32) = if is_buddies {
-        (1, 108.0)
-    } else {
-        (3, 128.0)
-    };
-
-    let card_w = (content_w + pad_x * 2.0).min((logical_w - 8.0).max(96.0));
-    let card_h = pad_y * 2.0 + rows_count as f32 * row_h + 4.0 + btn_h;
+    let draw_scale = scale * ui_s;
+    let total_w = layout.width;
+    let total_h = layout.height;
 
     let pos = scene.summary.display.position.as_str();
     let x = match pos {
-        "top-right" | "bottom-right" => (pill_rect.right() - card_w).max(CORNER_MARGIN),
+        "top-right" | "bottom-right" => (pill_rect.right() - total_w).max(layout.margin),
         _ => pill_rect
             .x
-            .min((logical_w - card_w - CORNER_MARGIN).max(CORNER_MARGIN)),
+            .min((logical_w - total_w - layout.margin).max(layout.margin)),
     };
-    let y = (pill_rect.bottom() + 3.0).min((logical_h - card_h - CORNER_MARGIN).max(4.0));
-
-    let bmp_w = (card_w * scale).ceil().max(1.0) as u32;
-    let bmp_h = (card_h * scale).ceil().max(1.0) as u32;
-    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
-
-    let rect = HudRect::new(0.0, 0.0, bmp_w as f32, bmp_h as f32);
-    canvas.fill_rounded_rect(rect, 7.0 * scale, [0.07, 0.08, 0.10, 0.78]);
-    canvas.stroke_rounded_rect(rect, 7.0 * scale, [1.0, 1.0, 1.0, 0.16], scale);
-
-    let muted = [1.0, 1.0, 1.0, 0.68];
-    let bright = [1.0, 1.0, 1.0, 0.94];
-    let mut targets = Vec::new();
-
-    if is_buddies {
-        let cy = (pad_y + row_h * 0.5) * scale;
-        canvas.draw_text_centered(font, "暂无在线好友", pad_x * scale, cy, font_px, muted);
-    } else {
-        let rows = if scene.is_gamepad {
-            [
-                ("手柄按键", format_number(scene.summary.today_gamepad_presses)),
-                ("摇杆时长", format_time(scene.summary.today_gamepad_stick_seconds)),
-                ("上次按键", format_number(scene.summary.last_gamepad_presses)),
-            ]
-        } else {
-            [
-                ("今日活跃", format_time(scene.summary.today_active_seconds)),
-                ("上次按键", format_number(scene.summary.last_key_presses)),
-                ("上次点击", format_number(scene.summary.last_mouse_clicks)),
-            ]
-        };
-        for (idx, (label, value)) in rows.iter().enumerate() {
-            let cy = (pad_y + idx as f32 * row_h + row_h * 0.5) * scale;
-            canvas.draw_text_centered(font, label, pad_x * scale, cy, font_px, muted);
-            let vw = font.measure_text(value, font_px);
-            canvas.draw_text_centered(
-                font,
-                value,
-                (card_w - pad_x) * scale - vw,
-                cy,
-                font_px,
-                bright,
-            );
-        }
+    // Strictly below the pill — NEVER clamp upward into `pill_rect`!
+    let y = pill_rect.bottom() + layout.gap;
+    if total_h <= 0.0 || y + 10.0 * ui_s > logical_h {
+        return None;
     }
 
-    // Compact footer buttons: tab switch + close.
-    let btn_y = pad_y + rows_count as f32 * row_h + 4.0;
-    let tab_label = if is_buddies { "今日" } else { "好友榜" };
-    let close_w = 24.0;
-    let tab_w = (card_w - pad_x * 2.0 - close_w - 4.0).max(40.0);
-
-    let tab_rect = HudRect::new(pad_x * scale, btn_y * scale, tab_w * scale, btn_h * scale);
-    canvas.fill_rounded_rect(tab_rect, 4.5 * scale, [1.0, 1.0, 1.0, 0.14]);
-    let tw = font.measure_text(tab_label, font_px);
-    canvas.draw_text_centered(
-        font,
-        tab_label,
-        tab_rect.x + (tab_rect.width - tw) * 0.5,
-        tab_rect.y + tab_rect.height * 0.5,
-        font_px,
-        bright,
+    let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
+    let bmp_h = (total_h * scale).ceil().max(1.0) as u32;
+    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+    let container_rect = HudRect::new(0.0, 0.0, bmp_w as f32, bmp_h as f32);
+    let radius = 8.0 * draw_scale;
+    canvas.fill_rounded_rect(container_rect, radius, [0.06, 0.07, 0.09, 0.74]);
+    canvas.stroke_rounded_rect(
+        container_rect,
+        radius,
+        [1.0, 1.0, 1.0, 0.14],
+        (0.9 * draw_scale).max(1.0),
     );
-    targets.push(HudTarget {
-        plugin: plugin_id.to_owned(),
-        id: "page_next".to_owned(),
-        rect: HudRect::new((x + pad_x) * scale, (y + btn_y) * scale, tab_w * scale, btn_h * scale),
-    });
 
-    let close_x = card_w - pad_x - close_w;
-    let close_rect = HudRect::new(close_x * scale, btn_y * scale, close_w * scale, btn_h * scale);
-    canvas.fill_rounded_rect(close_rect, 4.5 * scale, [1.0, 1.0, 1.0, 0.08]);
-    let cw = font.measure_text("×", font_px);
-    canvas.draw_text_centered(
-        font,
-        "×",
-        close_rect.x + (close_rect.width - cw) * 0.5,
-        close_rect.y + close_rect.height * 0.5,
-        font_px,
-        muted,
-    );
-    targets.push(HudTarget {
+    let full_device_rect = HudRect::new(x * scale, y * scale, total_w * scale, total_h * scale);
+    let mut targets = vec![HudTarget {
         plugin: plugin_id.to_owned(),
-        id: "details_close".to_owned(),
-        rect: HudRect::new(
-            (x + close_x) * scale,
-            (y + btn_y) * scale,
-            close_w * scale,
-            btn_h * scale,
-        ),
-    });
+        id: "details_body".to_owned(),
+        rect: full_device_rect,
+    }];
+
+    // Compact segmented top tab bar (`今日 | 好友 N`) so switching pages never fights row clicks.
+    let inner_w = (total_w - layout.pad_x * 2.0).max(24.0 * ui_s);
+    let track_rect = HudRect::new(
+        layout.pad_x * scale,
+        layout.pad_y * scale,
+        inner_w * scale,
+        layout.tab_bar_h * scale,
+    );
+    canvas.fill_rounded_rect(track_rect, 4.5 * draw_scale, [1.0, 1.0, 1.0, 0.07]);
+    let tab_w = (inner_w - 2.0 * ui_s) * 0.5;
+    let tab_h = (layout.tab_bar_h - 2.0 * ui_s).max(8.0 * ui_s);
+    let buddies_label = if layout.online_total > 0 {
+        format!("好友 {}", layout.online_total)
+    } else {
+        "好友".to_owned()
+    };
+    let tab_font_px = 8.8 * draw_scale;
+    for (idx, (tab_id, label, active)) in [
+        ("tab_today", "今日".to_owned(), !layout.is_buddies),
+        ("tab_buddies", buddies_label, layout.is_buddies),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx = layout.pad_x + 1.0 * ui_s + idx as f32 * tab_w;
+        let ty = layout.pad_y + 1.0 * ui_s;
+        let hovered = scene.hovered_target == Some(tab_id);
+        let tr = HudRect::new(tx * scale, ty * scale, tab_w * scale, tab_h * scale);
+        if active {
+            canvas.fill_rounded_rect(tr, 3.8 * draw_scale, [1.0, 1.0, 1.0, 0.22]);
+            canvas.stroke_rounded_rect(
+                tr,
+                3.8 * draw_scale,
+                [1.0, 1.0, 1.0, 0.30],
+                (0.8 * draw_scale).max(1.0),
+            );
+        } else if hovered {
+            canvas.fill_rounded_rect(tr, 3.8 * draw_scale, [1.0, 0.88, 0.56, 0.24]);
+            canvas.stroke_rounded_rect(
+                tr,
+                3.8 * draw_scale,
+                [1.0, 0.84, 0.42, 0.72],
+                (0.9 * draw_scale).max(1.0),
+            );
+        }
+        let text_color = if active {
+            [1.0, 1.0, 1.0, 0.98]
+        } else if hovered {
+            [1.0, 0.96, 0.84, 0.98]
+        } else {
+            [1.0, 1.0, 1.0, 0.58]
+        };
+        let lw = font.measure_text(&label, tab_font_px);
+        canvas.draw_text_centered(
+            font,
+            &label,
+            tr.x + (tr.width - lw) * 0.5,
+            tr.y + tr.height * 0.5,
+            tab_font_px,
+            text_color,
+        );
+        targets.push(HudTarget {
+            plugin: plugin_id.to_owned(),
+            id: tab_id.to_owned(),
+            rect: HudRect::new((x + tx) * scale, (y + ty) * scale, tab_w * scale, tab_h * scale),
+        });
+    }
+
+    let body_top = layout.pad_y + layout.tab_bar_h + layout.tab_gap;
+
+    if layout.is_buddies {
+        let mut online: Vec<&PeerInfo> = scene.peers.iter().filter(|p| p.online).collect();
+        online.sort_by(|a, b| {
+            (b.today.key_presses + b.today.mouse_clicks)
+                .cmp(&(a.today.key_presses + a.today.mouse_clicks))
+        });
+        online.truncate(layout.visible_peers);
+
+        if online.is_empty() {
+            let cy = (body_top + 6.5 * ui_s) * scale;
+            canvas.draw_text_centered(
+                font,
+                "暂无好友数据",
+                layout.pad_x * scale,
+                cy,
+                DETAIL_FONT_SIZE * draw_scale,
+                [1.0, 1.0, 1.0, 0.72],
+            );
+        } else {
+            let medal_colors: [[f32; 4]; 3] = [
+                [0.96, 0.72, 0.19, 0.98], // gold
+                [0.75, 0.78, 0.83, 0.98], // silver
+                [0.80, 0.50, 0.29, 0.98], // bronze
+            ];
+            let amber_name = [1.0, 0.65, 0.31, 0.96];
+            let hover_name = [1.0, 0.90, 0.56, 1.0];
+            let active_name = [1.0, 0.94, 0.66, 1.0];
+            let white_text = [1.0, 1.0, 1.0, 0.92];
+            let muted_icon = [1.0, 1.0, 1.0, 0.80];
+
+            for (idx, peer) in online.iter().enumerate() {
+                let row_top = body_top + idx as f32 * (layout.peer_row_h + layout.peer_gap);
+                let target_id = format!("peer_select:{}", peer.client_id);
+                let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
+                let is_hovered = scene.hovered_target == Some(target_id.as_str());
+                let row_pad_x = (layout.pad_x - 3.5 * ui_s).max(2.0);
+                let row_w = (total_w - row_pad_x * 2.0).max(24.0 * ui_s);
+                let hi_rect = HudRect::new(
+                    row_pad_x * scale,
+                    (row_top - 1.0 * ui_s).max(1.0) * scale,
+                    row_w * scale,
+                    (layout.peer_row_h + 1.5 * ui_s) * scale,
+                );
+                if is_selected {
+                    canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 0.78, 0.25, 0.24]);
+                    canvas.stroke_rounded_rect(
+                        hi_rect,
+                        5.0 * draw_scale,
+                        [1.0, 0.84, 0.32, 0.94],
+                        (1.2 * draw_scale).max(1.0),
+                    );
+                    let accent_w = (2.8 * draw_scale).max(2.0);
+                    canvas.fill_rounded_rect(
+                        HudRect::new(
+                            hi_rect.x + (1.0 * draw_scale),
+                            hi_rect.y + 3.0 * draw_scale,
+                            accent_w,
+                            (hi_rect.height - 6.0 * draw_scale).max(2.0),
+                        ),
+                        accent_w * 0.5,
+                        [1.0, 0.84, 0.30, 1.0],
+                    );
+                } else if is_hovered {
+                    canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 1.0, 1.0, 0.16]);
+                    canvas.stroke_rounded_rect(
+                        hi_rect,
+                        5.0 * draw_scale,
+                        [1.0, 0.88, 0.52, 0.82],
+                        (1.1 * draw_scale).max(1.0),
+                    );
+                    let accent_w = (2.4 * draw_scale).max(2.0);
+                    canvas.fill_rounded_rect(
+                        HudRect::new(
+                            hi_rect.x + (1.0 * draw_scale),
+                            hi_rect.y + 3.5 * draw_scale,
+                            accent_w,
+                            (hi_rect.height - 7.0 * draw_scale).max(2.0),
+                        ),
+                        accent_w * 0.5,
+                        [1.0, 0.86, 0.45, 0.92],
+                    );
+                }
+
+                // Line 1: Medal badge + amber nickname + clock icon + active time
+                let line1_y = (row_top + 6.5 * ui_s) * scale;
+                let medal_cx = (layout.pad_x + 5.0 * ui_s) * scale;
+                canvas.fill_circle(medal_cx, line1_y, (4.8 * draw_scale).max(2.4), medal_colors[idx.min(2)]);
+                let rank = format!("{}", idx + 1);
+                let rank_px = 7.0 * draw_scale;
+                let rw = font.measure_text(&rank, rank_px);
+                canvas.draw_text_centered(
+                    font,
+                    &rank,
+                    medal_cx - rw * 0.5,
+                    line1_y,
+                    rank_px,
+                    [0.14, 0.12, 0.08, 0.98],
+                );
+
+                let name = truncate_chars(&peer.nickname, 6);
+                let name_px = 9.8 * draw_scale;
+                let name_x_log = layout.pad_x + 12.5 * ui_s;
+                canvas.draw_text_centered(
+                    font,
+                    &name,
+                    name_x_log * scale,
+                    line1_y,
+                    name_px,
+                    if is_selected {
+                        active_name
+                    } else if is_hovered {
+                        hover_name
+                    } else {
+                        amber_name
+                    },
+                );
+
+                let time_text = format_time(peer.today.active_sec);
+                let time_px = 8.8 * draw_scale;
+                let tw_log = font.measure_text(&time_text, time_px) / scale;
+                let time_x_log = total_w - layout.pad_x - tw_log;
+                let clock_x_log = time_x_log - 10.0 * ui_s;
+                canvas.draw_text_centered(
+                    font,
+                    &time_text,
+                    time_x_log * scale,
+                    line1_y,
+                    time_px,
+                    white_text,
+                );
+                canvas.draw_clock_icon(clock_x_log * scale, line1_y, draw_scale * 0.92, muted_icon);
+
+                // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks (+ "发" / "表情" hint)
+                let line2_y = (row_top + 18.0 * ui_s) * scale;
+                let mut pen_x = layout.pad_x + 1.0 * ui_s;
+                canvas.draw_keyboard_icon(pen_x * scale, line2_y, draw_scale * 0.86, muted_icon);
+                pen_x += 12.0 * ui_s;
+                let stat_px = 9.0 * draw_scale;
+                let k_text = format_number(peer.today.key_presses);
+                canvas.draw_text_centered(font, &k_text, pen_x * scale, line2_y, stat_px, white_text);
+                pen_x += font.measure_text(&k_text, stat_px) / scale + 7.5 * ui_s;
+                canvas.draw_mouse_icon(pen_x * scale, line2_y, draw_scale * 0.82, muted_icon);
+                pen_x += 8.4 * ui_s;
+                let m_text = format_number(peer.today.mouse_clicks);
+                canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, stat_px, white_text);
+
+                if is_selected {
+                    let badge_w = 13.5 * draw_scale;
+                    let badge_h = 10.0 * draw_scale;
+                    let bx = (total_w - layout.pad_x) * scale - badge_w;
+                    let by = line2_y - badge_h * 0.5;
+                    canvas.fill_rounded_rect(
+                        HudRect::new(bx, by, badge_w, badge_h),
+                        3.5 * draw_scale,
+                        [1.0, 0.78, 0.24, 0.96],
+                    );
+                    let f_px = 7.4 * draw_scale;
+                    let bw = font.measure_text("发", f_px);
+                    canvas.draw_text_centered(
+                        font,
+                        "发",
+                        bx + (badge_w - bw) * 0.5,
+                        line2_y,
+                        f_px,
+                        [0.12, 0.10, 0.06, 0.98],
+                    );
+                } else if is_hovered {
+                    let badge_w = 21.0 * draw_scale;
+                    let badge_h = 10.0 * draw_scale;
+                    let bx = (total_w - layout.pad_x) * scale - badge_w;
+                    let by = line2_y - badge_h * 0.5;
+                    canvas.fill_rounded_rect(
+                        HudRect::new(bx, by, badge_w, badge_h),
+                        3.5 * draw_scale,
+                        [1.0, 1.0, 1.0, 0.20],
+                    );
+                    let f_px = 7.0 * draw_scale;
+                    let bw = font.measure_text("表情", f_px);
+                    canvas.draw_text_centered(
+                        font,
+                        "表情",
+                        bx + (badge_w - bw) * 0.5,
+                        line2_y,
+                        f_px,
+                        [1.0, 0.96, 0.84, 0.98],
+                    );
+                }
+
+                // Whole-row clickable hitbox so clicking anywhere on the buddy selects/toggles them.
+                targets.push(HudTarget {
+                    plugin: plugin_id.to_owned(),
+                    id: target_id,
+                    rect: HudRect::new(
+                        (x + row_pad_x) * scale,
+                        (y + row_top) * scale,
+                        row_w * scale,
+                        layout.peer_row_h * scale,
+                    ),
+                });
+            }
+        }
+    } else {
+        // Exact v1.1.5 Page 0 `.stats-detail`: Today Active / Gamepad + Last Record.
+        let title_px = 9.5 * draw_scale;
+        let row_px = 9.0 * draw_scale;
+        let title_color = [1.0, 1.0, 1.0, 0.56];
+        let label_color = [1.0, 1.0, 1.0, 0.72];
+        let value_color = [1.0, 1.0, 1.0, 0.94];
+        let title_h = 12.0 * ui_s;
+        let row_h = 11.5 * ui_s;
+        let section_gap = 3.0 * ui_s;
+        let mut cy_log = body_top;
+
+        if scene.is_gamepad {
+            canvas.draw_gamepad_icon(
+                layout.pad_x * scale,
+                (cy_log + title_h * 0.5) * scale,
+                draw_scale * 0.82,
+                title_color,
+            );
+            canvas.draw_text_centered(
+                font,
+                "今日手柄",
+                (layout.pad_x + 12.5 * ui_s) * scale,
+                (cy_log + title_h * 0.5) * scale,
+                title_px,
+                title_color,
+            );
+            cy_log += title_h;
+            for (label, value) in [
+                ("按键", format_number(scene.summary.today_gamepad_presses)),
+                ("摇杆", format_time(scene.summary.today_gamepad_stick_seconds)),
+            ] {
+                let mid = (cy_log + row_h * 0.5) * scale;
+                canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+                let vw = font.measure_text(&value, row_px);
+                canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+                cy_log += row_h;
+            }
+            cy_log += section_gap;
+            canvas.draw_text_centered(
+                font,
+                "上次记录",
+                layout.pad_x * scale,
+                (cy_log + title_h * 0.5) * scale,
+                title_px,
+                title_color,
+            );
+            cy_log += title_h;
+            let mid = (cy_log + row_h * 0.5) * scale;
+            canvas.draw_text_centered(font, "按键", (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+            let value = format_number(scene.summary.last_gamepad_presses);
+            let vw = font.measure_text(&value, row_px);
+            canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+        } else {
+            canvas.draw_clock_icon(
+                layout.pad_x * scale,
+                (cy_log + title_h * 0.5) * scale,
+                draw_scale * 0.88,
+                title_color,
+            );
+            canvas.draw_text_centered(
+                font,
+                "今日活跃",
+                (layout.pad_x + 10.5 * ui_s) * scale,
+                (cy_log + title_h * 0.5) * scale,
+                title_px,
+                title_color,
+            );
+            cy_log += title_h;
+            let active_val = format_time(scene.summary.today_active_seconds);
+            canvas.draw_text_centered(
+                font,
+                &active_val,
+                (layout.pad_x + 4.0 * ui_s) * scale,
+                (cy_log + row_h * 0.5) * scale,
+                title_px,
+                value_color,
+            );
+            cy_log += row_h + section_gap;
+
+            canvas.draw_text_centered(
+                font,
+                "上次记录",
+                layout.pad_x * scale,
+                (cy_log + title_h * 0.5) * scale,
+                title_px,
+                title_color,
+            );
+            cy_log += title_h;
+            for (label, value) in [
+                ("按键", format_number(scene.summary.last_key_presses)),
+                ("点击", format_number(scene.summary.last_mouse_clicks)),
+            ] {
+                let mid = (cy_log + row_h * 0.5) * scale;
+                canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+                let vw = font.measure_text(&value, row_px);
+                canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+                cy_log += row_h;
+            }
+        }
+    }
 
     Some(RenderedPart {
         origin_x: x * scale,
@@ -1440,4 +1775,107 @@ fn rainbow_color(t: f32) -> [f32; 3] {
         STOPS[idx][1] + (STOPS[idx + 1][1] - STOPS[idx][1]) * frac,
         STOPS[idx][2] + (STOPS[idx + 1][2] - STOPS[idx][2]) * frac,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bongocat_cnt::{StatsDisplay, TodayStats};
+
+    #[test]
+    fn hud_ui_scale_clamps_and_shrinks_on_small_windows() {
+        assert!((hud_ui_scale(280.0, 168.0) - 1.0).abs() < 0.001);
+        let small = hud_ui_scale(150.0, 90.0);
+        assert!(small > 0.50 && small < 0.58, "got {small}");
+        assert!((hud_ui_scale(80.0, 40.0) - 0.48).abs() < 0.001);
+        assert!((hud_ui_scale(1000.0, 600.0) - 1.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn small_viewport_has_zero_overlap_and_name_only_peer_hitboxes() {
+        let font = match bongocat_plugin_hud::load_platform_font() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let summary = StatsSummary {
+            display: StatsDisplay {
+                visible: true,
+                position: "bottom-left".into(),
+            },
+            today_date: "2026-12-29".into(),
+            today_active_seconds: 3660,
+            today_key_presses: 2021,
+            today_mouse_clicks: 508,
+            today_gamepad_presses: 0,
+            today_gamepad_stick_seconds: 0,
+            last_key_presses: 1200,
+            last_mouse_clicks: 300,
+            last_gamepad_presses: 0,
+        };
+        let peers = vec![
+            PeerInfo {
+                nickname: "PeerA".into(),
+                client_id: "p1".into(),
+                online: true,
+                today: TodayStats { key_presses: 9791, mouse_clicks: 2575, active_sec: 7500 },
+                first_seen_at: 1,
+                last_seen_at: 10,
+            },
+            PeerInfo {
+                nickname: "好友B".into(),
+                client_id: "p2".into(),
+                online: true,
+                today: TodayStats { key_presses: 6367, mouse_clicks: 4193, active_sec: 7140 },
+                first_seen_at: 2,
+                last_seen_at: 10,
+            },
+            PeerInfo {
+                nickname: "好友A".into(),
+                client_id: "p3".into(),
+                online: true,
+                today: TodayStats { key_presses: 41, mouse_clicks: 682, active_sec: 420 },
+                first_seen_at: 3,
+                last_seen_at: 10,
+            },
+        ];
+
+        for page in [0u8, 1u8] {
+            let vp = HudViewport { width: 150, height: 90, scale: 1.0 };
+            let scene = CntHudScene {
+                summary: &summary,
+                peers: &peers,
+                is_gamepad: false,
+                details_open: true,
+                details_page: page,
+                emoji_bar_peer: None,
+                hovered_target: None,
+                bubble: None,
+                floating_emojis: &[],
+            };
+            let layer = render_cnt_hud(&font, vp, "com.bongocat.cnt", &scene).unwrap();
+            let pill = layer.targets.iter().find(|t| t.id == "pill_toggle").unwrap();
+            let body = layer.targets.iter().find(|t| t.id == "details_body").unwrap();
+            assert!(layer.targets.iter().any(|t| t.id == "tab_today"));
+            assert!(layer.targets.iter().any(|t| t.id == "tab_buddies"));
+            assert!(
+                pill.rect.bottom() <= body.rect.y + 0.01,
+                "page {page} overlap: pill bottom {} > body y {}",
+                pill.rect.bottom(),
+                body.rect.y
+            );
+            assert!(body.rect.bottom() <= 90.0 + 0.5, "body exceeds viewport: {}", body.rect.bottom());
+            if page == 1 {
+                let p1 = layer.targets.iter().find(|t| t.id == "peer_select:p1").unwrap();
+                // Whole-row selection: both left-top and right-bottom of the row must hit `peer_select:p1`.
+                assert_eq!(
+                    layer.target_at(p1.rect.x + 2.0, p1.rect.y + 2.0).map(|t| t.id.as_str()),
+                    Some("peer_select:p1")
+                );
+                assert_eq!(
+                    layer.target_at(p1.rect.right() - 2.0, p1.rect.bottom() - 2.0).map(|t| t.id.as_str()),
+                    Some("peer_select:p1")
+                );
+            }
+        }
+    }
 }

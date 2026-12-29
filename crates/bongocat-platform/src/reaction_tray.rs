@@ -19,11 +19,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,16 +50,20 @@ struct TrayMetrics {
 
 impl TrayMetrics {
     fn from_scale(scale: f32) -> Self {
-        let s = scale.clamp(0.5, 4.0);
+        let s = scale.clamp(0.42, 4.0);
         Self {
             pad_x: 6.0 * s,
-            pad_y: 4.0 * s,
-            bar_h: 36.0 * s,
-            tile_size: 28.0 * s,
+            pad_y: 4.5 * s,
+            bar_h: 35.0 * s,
+            tile_size: 26.0 * s,
             tile_gap: 2.0 * s,
             radius: 10.0 * s,
         }
     }
+}
+
+fn clamped_scale(scale: f32) -> f32 {
+    scale.clamp(0.42, 4.0)
 }
 
 fn tray_font() -> Option<&'static crate::gdi_font::GdiFont> {
@@ -80,19 +85,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// Returns `(track_left_px, Option<chip_width_px>)` reserving space for the left target chip.
 fn track_layout(width: u32, scale: f32, target_nickname: &str) -> (f32, Option<f32>) {
-    let m = TrayMetrics::from_scale(scale);
+    let s = clamped_scale(scale);
+    let m = TrayMetrics::from_scale(s);
+    if (width as f32) < 210.0 * s {
+        return (m.pad_x, None);
+    }
     let label = truncate_chars(target_nickname, 5);
     if label.is_empty() {
         return (m.pad_x, None);
     }
-    let font_px = 10.0 * scale;
+    let font_px = 10.0 * s;
     let text_w = tray_font()
         .map(|f| f.measure_text(&label, font_px))
-        .unwrap_or_else(|| label.chars().count() as f32 * 8.5 * scale);
-    let dot_space = 8.0 * scale;
-    let max_chip_w = (width as f32 * 0.34).max(32.0 * scale);
-    let chip_w = (dot_space + text_w + 10.0 * scale).clamp(32.0 * scale, max_chip_w);
-    (m.pad_x + chip_w + 6.0 * scale, Some(chip_w))
+        .unwrap_or_else(|| label.chars().count() as f32 * 8.5 * s);
+    let dot_space = 8.0 * s;
+    let max_chip_w = (width as f32 * 0.26).max(32.0 * s);
+    let chip_w = (dot_space + text_w + 10.0 * s).clamp(32.0 * s, max_chip_w);
+    (m.pad_x + chip_w + 6.0 * s, Some(chip_w))
 }
 
 fn content_width_px(emoji_count: usize, scale: f32) -> f32 {
@@ -327,6 +336,15 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match message {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if state.hover_index.is_some()
+                && let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) }
+            {
+                unsafe { SetCursor(Some(cursor)) };
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_MOUSEMOVE => {
             if !state.tracking_leave {
                 let mut tme = TRACKMOUSEEVENT {
@@ -566,7 +584,8 @@ pub(crate) fn render_tray_bgra(
     if width == 0 || height == 0 {
         return pixels;
     }
-    let m = TrayMetrics::from_scale(scale);
+    let s = clamped_scale(scale);
+    let m = TrayMetrics::from_scale(s);
     let bar_h = m.bar_h.min(height as f32);
 
     // 1. Dark translucent frosted bar matching `1.1.5` `.tray-wrap`.
@@ -590,14 +609,14 @@ pub(crate) fn render_tray_bgra(
         width as f32,
         bar_h,
         m.radius,
-        (1.0 * scale).max(1.0),
+        (1.0 * s).max(1.0),
         [1.0, 1.0, 1.0, 0.16],
     );
 
     // 1b. Warm-gold target recipient badge so users always know who receives the emoji.
-    let (track_left, chip_w_opt) = track_layout(width, scale, target_nickname);
+    let (track_left, chip_w_opt) = track_layout(width, s, target_nickname);
     if let Some(chip_w) = chip_w_opt {
-        let chip_h = (22.0 * scale).min((bar_h - 6.0 * scale).max(14.0));
+        let chip_h = (22.0 * s).min((bar_h - 6.0 * s).max(14.0));
         let chip_x = m.pad_x;
         let chip_y = (bar_h - chip_h) * 0.5;
         fill_rounded_rect_bgra(
@@ -608,7 +627,7 @@ pub(crate) fn render_tray_bgra(
             chip_y,
             chip_w,
             chip_h,
-            6.0 * scale,
+            6.0 * s,
             [1.0, 0.78, 0.25, 0.22],
         );
         stroke_rounded_rect_bgra(
@@ -619,8 +638,8 @@ pub(crate) fn render_tray_bgra(
             chip_y,
             chip_w,
             chip_h,
-            6.0 * scale,
-            (1.0 * scale).max(1.0),
+            6.0 * s,
+            (1.0 * s).max(1.0),
             [1.0, 0.80, 0.30, 0.62],
         );
         // Active gold dot indicator.
@@ -628,9 +647,9 @@ pub(crate) fn render_tray_bgra(
             &mut pixels,
             width,
             height,
-            chip_x + 6.5 * scale,
+            chip_x + 6.5 * s,
             chip_y + chip_h * 0.5,
-            2.1 * scale,
+            2.1 * s,
             [1.0, 0.82, 0.28, 0.98],
         );
         let label = truncate_chars(target_nickname, 5);
@@ -641,17 +660,17 @@ pub(crate) fn render_tray_bgra(
                 height,
                 font,
                 &label,
-                chip_x + 11.5 * scale,
+                chip_x + 11.5 * s,
                 chip_y + chip_h * 0.5,
-                10.0 * scale,
+                10.0 * s,
                 [1.0, 0.95, 0.82, 0.98],
-                (chip_x + chip_w - 3.0 * scale).ceil() as i64,
+                (chip_x + chip_w - 3.0 * s).ceil() as i64,
             );
         }
         // Subtle vertical divider between target badge and emoji track.
-        let div_x = (track_left - 3.0 * scale).round() as i64;
-        let div_y0 = (7.0 * scale).round() as i64;
-        let div_y1 = (bar_h - 7.0 * scale).round() as i64;
+        let div_x = (track_left - 3.0 * s).round() as i64;
+        let div_y0 = (7.0 * s).round() as i64;
+        let div_y1 = (bar_h - 7.0 * s).round() as i64;
         for py in div_y0..div_y1 {
             blend_bgra(&mut pixels, width, height, div_x, py, [1.0, 1.0, 1.0, 0.16]);
         }
@@ -669,7 +688,7 @@ pub(crate) fn render_tray_bgra(
         }
         let hovered = hover_index == Some(idx);
         let tile_bg = if hovered {
-            [1.0, 1.0, 1.0, 0.24]
+            [1.0, 0.94, 0.78, 0.30]
         } else {
             [1.0, 1.0, 1.0, 0.06]
         };
@@ -681,15 +700,32 @@ pub(crate) fn render_tray_bgra(
             ty,
             m.tile_size,
             m.tile_size,
-            6.0 * scale,
+            6.0 * s,
             tile_bg,
             clip_left,
             clip_right,
         );
-        let draw_px = if hovered { 21.0 * scale } else { 18.5 * scale };
+        if hovered {
+            stroke_rounded_rect_clipped_bgra(
+                &mut pixels,
+                width,
+                height,
+                tx,
+                ty,
+                m.tile_size,
+                m.tile_size,
+                6.0 * s,
+                (1.35 * s).max(1.0),
+                [1.0, 0.84, 0.36, 0.95],
+                clip_left,
+                clip_right,
+            );
+        }
+        let draw_px = if hovered { 21.5 * s } else { 17.5 * s };
+        let pop_y = if hovered { -1.0 * s } else { 0.0 };
         if let Some((ew, eh, ergba)) = crate::gdi_font::rasterize_color_emoji(emoji, draw_px) {
             let ox = (tx + (m.tile_size - ew as f32) * 0.5).round() as i64;
-            let oy = (ty + (m.tile_size - eh as f32) * 0.5).round() as i64;
+            let oy = (ty + pop_y + (m.tile_size - eh as f32) * 0.5).round() as i64;
             blit_premul_rgba_to_bgra_clipped(
                 &mut pixels,
                 width,
@@ -705,13 +741,13 @@ pub(crate) fn render_tray_bgra(
         }
     }
 
-    // 3. Bottom 2px scroll progress indicator matching `1.1.5` `.tray-progress`.
-    let max_scroll = max_scroll_px(width, emojis.len(), scale, target_nickname);
+    // 3. Bottom scroll progress indicator matching `1.1.5` `.tray-progress`.
+    let max_scroll = max_scroll_px(width, emojis.len(), s, target_nickname);
     if max_scroll > 0.5 && height as f32 > bar_h + 1.0 {
-        let track_x = (10.0 * scale).min(width as f32 * 0.25);
+        let track_x = (10.0 * s).min(width as f32 * 0.20);
         let track_w = (width as f32 - track_x * 2.0).max(8.0);
-        let track_y = (bar_h + 1.0 * scale).min((height as f32 - 2.0).max(0.0));
-        let track_h = (2.0 * scale).clamp(1.5, 3.0);
+        let track_h = (2.5 * s).clamp(2.0, 3.5);
+        let track_y = (bar_h + 1.5 * s).min((height as f32 - track_h).max(0.0));
         fill_rounded_rect_bgra(
             &mut pixels,
             width,
@@ -721,10 +757,10 @@ pub(crate) fn render_tray_bgra(
             track_w,
             track_h,
             track_h * 0.5,
-            [1.0, 1.0, 1.0, 0.16],
+            [1.0, 1.0, 1.0, 0.22],
         );
         let (off_frac, width_frac) =
-            progress_bar_geometry(width, emojis.len(), scale, scroll_x, target_nickname);
+            progress_bar_geometry(width, emojis.len(), s, scroll_x, target_nickname);
         fill_rounded_rect_bgra(
             &mut pixels,
             width,
@@ -734,7 +770,7 @@ pub(crate) fn render_tray_bgra(
             (track_w * width_frac).max(4.0),
             track_h,
             track_h * 0.5,
-            [1.0, 1.0, 1.0, 0.65],
+            [1.0, 1.0, 1.0, 0.78],
         );
     }
 
@@ -901,6 +937,44 @@ fn fill_rounded_rect_clipped_bgra(
     for py in y0..y1 {
         for px in x0..x1 {
             let cov = rounded_cov(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
+            if cov > 0.0 {
+                let mut painted = color;
+                painted[3] *= cov;
+                blend_bgra(pixels, cw, ch, px, py, painted);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect_clipped_bgra(
+    pixels: &mut [u8],
+    cw: u32,
+    ch: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke_w: f32,
+    color: [f32; 4],
+    clip_left: i64,
+    clip_right: i64,
+) {
+    let x0 = (x.floor() as i64).max(0).max(clip_left);
+    let y0 = (y.floor() as i64).max(0);
+    let x1 = ((x + w).ceil() as i64).min(i64::from(cw)).min(clip_right);
+    let y1 = ((y + h).ceil() as i64).min(i64::from(ch));
+    let iw = (w - stroke_w * 2.0).max(0.0);
+    let ih = (h - stroke_w * 2.0).max(0.0);
+    let ir = (r - stroke_w).max(0.0);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let outer = rounded_cov(fx, fy, x, y, w, h, r);
+            let inner = rounded_cov(fx, fy, x + stroke_w, y + stroke_w, iw, ih, ir);
+            let cov = (outer - inner).max(0.0);
             if cov > 0.0 {
                 let mut painted = color;
                 painted[3] *= cov;

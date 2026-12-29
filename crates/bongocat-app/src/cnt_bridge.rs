@@ -78,6 +78,7 @@ struct CntLiveState {
     details_open: bool,
     details_page: u8,
     emoji_bar_peer: Option<String>,
+    hovered_target: Option<String>,
     is_gamepad_mode: bool,
     dirty: bool,
     last_keyboard_activity: u64,
@@ -103,6 +104,7 @@ impl Default for CntLiveState {
             details_open: false,
             details_page: 0,
             emoji_bar_peer: None,
+            hovered_target: None,
             is_gamepad_mode: false,
             dirty: true,
             last_keyboard_activity: 0,
@@ -160,14 +162,50 @@ impl CntBridge {
                 }
                 CntEvent::BuddyStatus(status) => {
                     state.peers = status.peers.clone();
+                    if state.emoji_bar_peer.as_deref().is_some_and(|sel| {
+                        !state.peers.iter().any(|p| p.online && p.client_id == sel)
+                    }) {
+                        state.emoji_bar_peer = None;
+                    }
                     state.buddy_status = Some(status);
                     state.dirty = true;
                 }
                 CntEvent::BuddyPeers(peers) => {
                     state.peers = peers;
+                    if state.emoji_bar_peer.as_deref().is_some_and(|sel| {
+                        !state.peers.iter().any(|p| p.online && p.client_id == sel)
+                    }) {
+                        state.emoji_bar_peer = None;
+                    }
                     state.dirty = true;
                 }
-                CntEvent::BuddyRelationship(_) => {}
+                CntEvent::BuddyRelationship(rel) => {
+                    let blocked: std::collections::HashSet<&str> =
+                        rel.blocked.iter().map(String::as_str).collect();
+                    if !blocked.is_empty() {
+                        state
+                            .peers
+                            .retain(|p| !blocked.contains(p.client_id.as_str()));
+                        state
+                            .reaction_queue
+                            .retain(|r| !blocked.contains(r.from_client_id.as_str()));
+                        if state
+                            .active_reaction
+                            .as_ref()
+                            .is_some_and(|r| blocked.contains(r.from_client_id.as_str()))
+                        {
+                            state.active_reaction = None;
+                        }
+                        if state
+                            .emoji_bar_peer
+                            .as_deref()
+                            .is_some_and(|sel| blocked.contains(sel))
+                        {
+                            state.emoji_bar_peer = None;
+                        }
+                        state.dirty = true;
+                    }
+                }
                 CntEvent::BuddyError(error) => {
                     state.last_error = Some(error);
                     state.dirty = true;
@@ -276,10 +314,13 @@ impl CntBridge {
             .peers
             .iter()
             .find(|p| p.online && p.client_id == selected)?;
+        let logical_w = (self.last_viewport.width as f32 / self.last_viewport.scale).max(1.0);
+        let logical_h = (self.last_viewport.height as f32 / self.last_viewport.scale).max(1.0);
+        let ui_s = crate::cnt_hud::hud_ui_scale(logical_w, logical_h);
         Some(ReactionTraySpec {
             emojis,
             target_nickname: peer.nickname.clone(),
-            scale: self.last_viewport.scale,
+            scale: self.last_viewport.scale * ui_s,
         })
     }
 
@@ -443,28 +484,65 @@ impl CntBridge {
             if interaction.plugin == CNT_PLUGIN_ID {
                 if let Ok(mut state) = self.live.lock() {
                     match interaction.id.as_str() {
-                        "pill_toggle" => {
-                            let online_exists = state.peers.iter().any(|p| p.online);
+                        "panel_right_click" => {
                             if !state.details_open {
                                 state.details_open = true;
-                                if online_exists {
-                                    state.details_page = 1;
-                                    state.emoji_bar_peer = state
-                                        .peers
-                                        .iter()
-                                        .filter(|p| p.online)
-                                        .max_by_key(|p| p.today.key_presses + p.today.mouse_clicks)
-                                        .map(|p| p.client_id.clone());
-                                }
+                                state.details_page = 0;
+                                state.emoji_bar_peer = None;
                             } else {
                                 state.details_open = false;
                                 state.emoji_bar_peer = None;
                             }
                             state.dirty = true;
                         }
-                        "page_next" => {
-                            state.details_page = state.details_page.wrapping_add(1) % 2;
+                        "pill_toggle" => {
+                            if !state.details_open {
+                                state.details_open = true;
+                                state.emoji_bar_peer = None;
+                                state.details_page = if state.peers.iter().any(|p| p.online) {
+                                    1
+                                } else {
+                                    0
+                                };
+                            } else {
+                                state.details_open = false;
+                                state.emoji_bar_peer = None;
+                            }
                             state.dirty = true;
+                        }
+                        "tab_today" => {
+                            state.details_page = 0;
+                            state.emoji_bar_peer = None;
+                            state.dirty = true;
+                        }
+                        "tab_buddies" => {
+                            state.details_page = 1;
+                            state.emoji_bar_peer = None;
+                            state.dirty = true;
+                        }
+                        "panel_wheel" | "page_next" => {
+                            state.emoji_bar_peer = None;
+                            state.details_page = (state.details_page + 1) % 2;
+                            state.dirty = true;
+                        }
+                        "details_body" => {}
+                        "outside_click" => {
+                            if state.emoji_bar_peer.take().is_some() {
+                                state.dirty = true;
+                            }
+                        }
+                        "hover_clear" => {
+                            if state.hovered_target.take().is_some() {
+                                state.dirty = true;
+                            }
+                        }
+                        id if id.starts_with("hover:") => {
+                            if let Some(rest) = id.strip_prefix("hover:")
+                                && state.hovered_target.as_deref() != Some(rest)
+                            {
+                                state.hovered_target = Some(rest.to_owned());
+                                state.dirty = true;
+                            }
                         }
                         "details_close" => {
                             state.details_open = false;
@@ -700,6 +778,7 @@ impl CntBridge {
                     state.details_open,
                     state.details_page,
                     state.emoji_bar_peer.clone(),
+                    state.hovered_target.clone(),
                     state.is_gamepad_mode,
                 ),
                 expired_transition,
@@ -719,6 +798,7 @@ impl CntBridge {
             details_open,
             details_page,
             emoji_bar_peer,
+            hovered_target,
             is_gamepad,
         ) = snapshot;
         let Some(summary) = summary else {
@@ -757,6 +837,7 @@ impl CntBridge {
                 details_open,
                 details_page,
                 emoji_bar_peer: emoji_bar_peer.as_deref(),
+                hovered_target: hovered_target.as_deref(),
                 bubble,
                 floating_emojis: &float_views,
             };

@@ -1093,7 +1093,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         bongocat_platform::ReactionTrayWindow::new().ok();
                                 }
                                 if let Some(tray) = reaction_tray.as_mut() {
-                                    let tray_h = (39.0 * spec.scale).round().max(26.0) as u32;
+                                    let tray_h = (40.5 * spec.scale).round().max(22.0) as u32;
                                     let tray_x = bounds.x;
                                     let tray_y = bounds.y.saturating_add(bounds.height as i32);
                                     tray.show_at(
