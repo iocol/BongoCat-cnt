@@ -6,6 +6,7 @@
 //! and limits `main.rs` / `product_windows.rs` / `product_shutdown.rs` to a handful
 //! of single-line seam hooks.
 
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, SyncSender},
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bongocat_cnt::{
     BuddyReaction, BuddyStatus, CntEvent, CntService, PeerInfo, StatsSummary,
-    hud::{format_detail_lines, format_pill_text},
+    hud::{ReactionBeat, format_detail_lines, format_pill_text, schedule_reaction_beats},
 };
 use bongocat_plugin_hud::{
     HudCompositor, HudConsumer, HudInteraction, HudLayer, HudProducer, HudViewport,
@@ -26,6 +27,18 @@ use bongocat_runtime::RuntimeClient;
 
 pub(crate) const CNT_PLUGIN_ID: &str = "com.bongocat.cnt";
 const REACTION_TOAST_DURATION: Duration = Duration::from_secs(8);
+const REACTION_PULSE_DURATION: Duration = Duration::from_millis(180);
+const MAX_REACTION_QUEUE: usize = 32;
+
+#[derive(Clone, Debug)]
+struct ActiveReaction {
+    from_client_id: String,
+    from_nickname: String,
+    emoji: String,
+    combo: u16,
+    beat_pulse_until: Instant,
+    expires_at: Instant,
+}
 
 /// Live state shared between the `bongocat-cnt` background event sink and the HUD pump.
 #[derive(Clone, Debug)]
@@ -34,7 +47,9 @@ struct CntLiveState {
     buddy_status: Option<BuddyStatus>,
     peers: Vec<PeerInfo>,
     last_error: Option<String>,
-    reaction: Option<(BuddyReaction, Instant)>,
+    reaction_queue: VecDeque<ReactionBeat>,
+    active_reaction: Option<ActiveReaction>,
+    last_pulse_active: bool,
     details_open: bool,
     details_page: u8,
     is_gamepad_mode: bool,
@@ -54,7 +69,9 @@ impl Default for CntLiveState {
             buddy_status: None,
             peers: Vec::new(),
             last_error: None,
-            reaction: None,
+            reaction_queue: VecDeque::new(),
+            active_reaction: None,
+            last_pulse_active: false,
             details_open: false,
             details_page: 0,
             is_gamepad_mode: false,
@@ -120,12 +137,13 @@ impl CntBridge {
                     state.peers = peers;
                     state.dirty = true;
                 }
+                CntEvent::BuddyRelationship(_) => {}
                 CntEvent::BuddyError(error) => {
                     state.last_error = Some(error);
                     state.dirty = true;
                 }
                 CntEvent::BuddyReaction(reaction) => {
-                    state.reaction = Some((reaction, Instant::now() + REACTION_TOAST_DURATION));
+                    enqueue_reaction(&mut state, &reaction, Instant::now());
                     state.dirty = true;
                 }
             }
@@ -145,10 +163,13 @@ impl CntBridge {
             state.buddy_status = Some(status);
         }
         if let Ok(reactions) = service.buddy.take_reactions()
-            && let Some(latest) = reactions.into_iter().last()
+            && !reactions.is_empty()
             && let Ok(mut state) = live.lock()
         {
-            state.reaction = Some((latest, Instant::now() + REACTION_TOAST_DURATION));
+            let now = Instant::now();
+            for reaction in reactions {
+                enqueue_reaction(&mut state, &reaction, now);
+            }
             state.dirty = true;
         }
 
@@ -180,6 +201,18 @@ impl CntBridge {
 
     pub(crate) fn service(&self) -> Arc<CntService> {
         Arc::clone(&self.service)
+    }
+
+    /// Returns true while a combo beat is waiting to play or pulsing on screen.
+    pub(crate) fn has_pending_reaction_beats(&self) -> bool {
+        let now = Instant::now();
+        self.live.lock().ok().is_some_and(|state| {
+            !state.reaction_queue.is_empty()
+                || state
+                    .active_reaction
+                    .as_ref()
+                    .is_some_and(|r| r.beat_pulse_until > now)
+        })
     }
 
     /// Reads monotonic input counters and gamepad sticks without modifying
@@ -288,6 +321,33 @@ impl CntBridge {
                             state.details_open = false;
                             state.dirty = true;
                         }
+                        id if id.starts_with("react:") => {
+                            let target_id = id["react:".len()..].to_owned();
+                            let peer_name = state
+                                .peers
+                                .iter()
+                                .find(|p| p.client_id == target_id)
+                                .map(|p| p.nickname.clone())
+                                .unwrap_or_else(|| "好友".to_owned());
+                            match self.service.buddy.send_reaction(target_id, "👍".to_owned()) {
+                                Ok(combo) => {
+                                    let now = Instant::now();
+                                    state.active_reaction = Some(ActiveReaction {
+                                        from_client_id: "self".to_owned(),
+                                        from_nickname: format!("已发给 {peer_name}"),
+                                        emoji: "👍".to_owned(),
+                                        combo,
+                                        beat_pulse_until: now + REACTION_PULSE_DURATION,
+                                        expires_at: now + Duration::from_secs(3),
+                                    });
+                                    state.dirty = true;
+                                }
+                                Err(error) => {
+                                    state.last_error = Some(error);
+                                    state.dirty = true;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -313,14 +373,38 @@ impl CntBridge {
             let Ok(mut state) = self.live.lock() else {
                 return;
             };
+            // Pop at most one due beat per tick so rapid overdue beats still animate visibly.
+            if state
+                .reaction_queue
+                .front()
+                .is_some_and(|beat| beat.play_at <= now)
+                && let Some(beat) = state.reaction_queue.pop_front()
+            {
+                state.active_reaction = Some(ActiveReaction {
+                    from_client_id: beat.from_client_id,
+                    from_nickname: beat.from_nickname,
+                    emoji: beat.emoji,
+                    combo: beat.combo,
+                    beat_pulse_until: now + REACTION_PULSE_DURATION,
+                    expires_at: now + REACTION_TOAST_DURATION,
+                });
+                state.dirty = true;
+            }
             let active_reaction = state
-                .reaction
+                .active_reaction
                 .as_ref()
-                .filter(|(_, deadline)| *deadline > now)
-                .map(|(reaction, _)| reaction.clone());
+                .filter(|r| r.expires_at > now)
+                .cloned();
+            let pulse_active = active_reaction
+                .as_ref()
+                .is_some_and(|r| r.beat_pulse_until > now);
+            if pulse_active != state.last_pulse_active {
+                state.last_pulse_active = pulse_active;
+                state.dirty = true;
+            }
             let expired_now = active_reaction.is_none();
-            if expired_now && state.reaction.is_some() {
-                state.reaction = None;
+            if expired_now && state.active_reaction.is_some() {
+                state.active_reaction = None;
                 state.dirty = true;
             }
             let expired_transition = expired_now != self.last_reaction_expired;
@@ -338,6 +422,7 @@ impl CntBridge {
                     state.summary.clone(),
                     state.peers.clone(),
                     active_reaction,
+                    pulse_active,
                     state.details_open,
                     state.details_page,
                     state.is_gamepad_mode,
@@ -351,7 +436,8 @@ impl CntBridge {
             return;
         }
 
-        let (summary, peers, active_reaction, details_open, details_page, is_gamepad) = snapshot;
+        let (summary, peers, active_reaction, pulse_active, details_open, details_page, is_gamepad) =
+            snapshot;
         let Some(summary) = summary else {
             return;
         };
@@ -380,6 +466,22 @@ impl CntBridge {
                             text: sanitize_for_font(&line, font),
                         });
                     }
+                    if details_page % 2 == 1 {
+                        let mut online_peers: Vec<&PeerInfo> =
+                            peers.iter().filter(|peer| peer.online).collect();
+                        online_peers.sort_by(|left, right| {
+                            let right_total = right.today.key_presses + right.today.mouse_clicks;
+                            let left_total = left.today.key_presses + left.today.mouse_clicks;
+                            right_total.cmp(&left_total)
+                        });
+                        for peer in online_peers.into_iter().take(3) {
+                            nodes.push(UiNode::button(
+                                format!("react:{}", peer.client_id),
+                                sanitize_reaction_text(&format!("👍 {}", peer.nickname), font),
+                                ActionIcon::Play,
+                            ));
+                        }
+                    }
                     let page_label = if details_page % 2 == 0 {
                         "好友榜"
                     } else {
@@ -390,10 +492,22 @@ impl CntBridge {
                 }
             }
             if let Some(reaction) = active_reaction {
-                let label = sanitize_for_font(
-                    &format!("{} {}", reaction.from_nickname, reaction.emoji),
-                    font,
-                );
+                let raw_label = if reaction.combo >= 2 {
+                    if pulse_active {
+                        format!(
+                            "★ {} ×{}  {}",
+                            reaction.emoji, reaction.combo, reaction.from_nickname
+                        )
+                    } else {
+                        format!(
+                            "{} ×{}  {}",
+                            reaction.emoji, reaction.combo, reaction.from_nickname
+                        )
+                    }
+                } else {
+                    format!("{} {}", reaction.emoji, reaction.from_nickname)
+                };
+                let label = sanitize_reaction_text(&raw_label, font);
                 nodes.push(UiNode::Text { text: label });
             }
             let view = PluginView {
@@ -415,6 +529,43 @@ impl CntBridge {
             (None, None) => HudLayer::empty(),
         };
         self.proxy_producer.publish(merged);
+    }
+}
+
+fn enqueue_reaction(state: &mut CntLiveState, reaction: &BuddyReaction, now: Instant) {
+    let owned_anchor = state
+        .reaction_queue
+        .back()
+        .map(|b| {
+            (
+                b.from_client_id.clone(),
+                b.emoji.clone(),
+                b.combo,
+                b.play_at,
+            )
+        })
+        .or_else(|| {
+            state.active_reaction.as_ref().map(|r| {
+                let anchor_time = r
+                    .beat_pulse_until
+                    .checked_sub(REACTION_PULSE_DURATION)
+                    .unwrap_or(now);
+                (
+                    r.from_client_id.clone(),
+                    r.emoji.clone(),
+                    r.combo,
+                    anchor_time,
+                )
+            })
+        });
+    let anchor = owned_anchor
+        .as_ref()
+        .map(|(id, emoji, combo, time)| (id.as_str(), emoji.as_str(), *combo, *time));
+    for beat in schedule_reaction_beats(reaction, anchor, now) {
+        if state.reaction_queue.len() >= MAX_REACTION_QUEUE {
+            state.reaction_queue.pop_front();
+        }
+        state.reaction_queue.push_back(beat);
     }
 }
 
@@ -446,6 +597,32 @@ fn sanitize_for_font(text: &str, font: &bongocat_plugin_hud::HudFont) -> String 
             '🥈' => "2.",
             '🥉' => "3.",
             '\u{fe0f}' => "",
+            _ => continue,
+        };
+        out.push_str(replacement);
+    }
+    out
+}
+
+/// Preserves real emoji glyphs rasterized by Windows GDI (`Segoe UI Emoji`),
+/// falling back to crisp Chinese labels only if the system font lacks a glyph.
+fn sanitize_reaction_text(text: &str, font: &bongocat_plugin_hud::HudFont) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\u{fe0f}' {
+            continue;
+        }
+        if font.has_glyph(ch) {
+            out.push(ch);
+            continue;
+        }
+        let replacement = match ch {
+            '👍' => "[赞]",
+            '❤' => "[心]",
+            '😂' => "[笑]",
+            '🔥' => "[火]",
+            '🎉' => "[庆]",
+            '🐱' => "[猫]",
             _ => continue,
         };
         out.push_str(replacement);

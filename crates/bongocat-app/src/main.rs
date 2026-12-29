@@ -1032,7 +1032,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bongocat_platform::trim_process_working_set();
                     }
                     was_idle = is_idle;
-                    let delay = if is_idle {
+                    let has_combo_beats = cnt_pump_bridge
+                        .lock()
+                        .ok()
+                        .is_some_and(|bridge| bridge.has_pending_reaction_beats());
+                    let delay = if has_combo_beats {
+                        Duration::from_millis(25)
+                    } else if is_idle {
                         Duration::from_millis(1000)
                     } else {
                         Duration::from_millis(100)

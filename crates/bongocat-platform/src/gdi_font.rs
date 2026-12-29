@@ -11,12 +11,15 @@ use std::{
 };
 use windows::{
     Win32::{
+        Foundation::{COLORREF, SIZE},
         Graphics::Gdi::{
-            ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW,
-            DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, FF_DONTCARE, GGO_GRAY8_BITMAP,
-            GGO_METRICS, GGI_MARK_NONEXISTING_GLYPHS, GLYPHMETRICS, GetGlyphIndicesW,
-            GetGlyphOutlineW, GetTextMetricsW, HDC, HFONT, LOGFONTW, MAT2, OUT_TT_PRECIS,
-            SelectObject, TEXTMETRICW,
+            ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, GGO_GRAY8_BITMAP, GGO_METRICS,
+            GGI_MARK_NONEXISTING_GLYPHS, GLYPHMETRICS, GdiFlush, GetGlyphIndicesW,
+            GetGlyphOutlineW, GetTextExtentPoint32W, GetTextMetricsW, HDC, HFONT, LOGFONTW, MAT2,
+            OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+            TextOutW,
         },
         System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
     },
@@ -48,6 +51,7 @@ struct CachedFont {
 struct GdiFontState {
     hdc: HDC,
     fonts: HashMap<u16, CachedFont>,
+    emoji_fonts: HashMap<u16, HFONT>,
     glyphs: HashMap<(char, u16), (GdiGlyphMetrics, Vec<u8>)>,
     has_glyph: HashMap<char, bool>,
 }
@@ -66,6 +70,7 @@ impl GdiFontState {
         Some(Self {
             hdc,
             fonts: HashMap::new(),
+            emoji_fonts: HashMap::new(),
             glyphs: HashMap::new(),
             has_glyph: HashMap::new(),
         })
@@ -148,32 +153,220 @@ impl GdiFontState {
         Some(line_metrics)
     }
 
+    fn ensure_emoji_font(&mut self, size_px: u16) -> Option<HFONT> {
+        let size_px = size_px.max(1);
+        if let Some(&hfont) = self.emoji_fonts.get(&size_px) {
+            return Some(hfont);
+        }
+        let mut logfont = LOGFONTW {
+            lfHeight: -(i32::from(size_px)),
+            lfWeight: 400,
+            lfCharSet: DEFAULT_CHARSET,
+            lfOutPrecision: OUT_TT_PRECIS,
+            lfClipPrecision: CLIP_DEFAULT_PRECIS,
+            lfQuality: ANTIALIASED_QUALITY,
+            lfPitchAndFamily: DEFAULT_PITCH.0 | FF_DONTCARE.0,
+            ..Default::default()
+        };
+        let face: Vec<u16> = "Segoe UI Emoji"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let copy_len = face.len().min(logfont.lfFaceName.len());
+        logfont.lfFaceName[..copy_len].copy_from_slice(&face[..copy_len]);
+        // SAFETY: `logfont` is initialized and null-terminated.
+        let hfont = unsafe {
+            CreateFontW(
+                logfont.lfHeight,
+                0,
+                0,
+                0,
+                logfont.lfWeight,
+                0,
+                0,
+                0,
+                logfont.lfCharSet,
+                logfont.lfOutPrecision,
+                logfont.lfClipPrecision,
+                logfont.lfQuality,
+                u32::from(logfont.lfPitchAndFamily),
+                PCWSTR(logfont.lfFaceName.as_ptr()),
+            )
+        };
+        if hfont.is_invalid() {
+            return None;
+        }
+        self.emoji_fonts.insert(size_px, hfont);
+        Some(hfont)
+    }
+
+    fn rasterize_emoji(&mut self, character: char, size_px: u16) -> Option<(GdiGlyphMetrics, Vec<u8>)> {
+        let size_px = size_px.clamp(8, 128);
+        let hfont = self.ensure_emoji_font(size_px)?;
+        let mut buf = [0u16; 2];
+        let utf16 = character.encode_utf16(&mut buf);
+
+        // SAFETY: create a temporary memory DC for DIB emoji rasterization so `self.hdc` stays clean.
+        let mem_dc = unsafe { CreateCompatibleDC(None) };
+        if mem_dc.is_invalid() {
+            return None;
+        }
+        // SAFETY: `hfont` is valid and owned by `self`.
+        let old_font = unsafe { SelectObject(mem_dc, hfont.into()) };
+
+        let mut extent = SIZE::default();
+        let got_extent = unsafe { GetTextExtentPoint32W(mem_dc, utf16, &mut extent) }.as_bool();
+        let advance = if got_extent && extent.cx > 0 {
+            extent.cx as f32
+        } else {
+            f32::from(size_px)
+        };
+        let mut tm = TEXTMETRICW::default();
+        let ascent = if unsafe { GetTextMetricsW(mem_dc, &mut tm) }.as_bool() {
+            tm.tmAscent
+        } else {
+            i32::from(size_px) * 4 / 5
+        };
+
+        let canvas_w = ((advance.ceil() as i32) + 8).clamp(i32::from(size_px), 256);
+        let canvas_h = (i32::from(size_px) * 2).clamp(16, 256);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: canvas_w,
+                biHeight: -canvas_h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid `mem_dc` and initialized `BITMAPINFO`.
+        let hbitmap = unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .ok();
+        let Some(hbitmap) = hbitmap else {
+            unsafe {
+                SelectObject(mem_dc, old_font);
+                let _ = DeleteDC(mem_dc);
+            }
+            return None;
+        };
+        if hbitmap.is_invalid() || bits.is_null() {
+            unsafe {
+                if !hbitmap.is_invalid() {
+                    let _ = DeleteObject(hbitmap.into());
+                }
+                SelectObject(mem_dc, old_font);
+                let _ = DeleteDC(mem_dc);
+            }
+            return None;
+        }
+
+        let pixel_count = (canvas_w as usize) * (canvas_h as usize);
+        // SAFETY: `bits` points to `pixel_count * 4` writable bytes allocated by `CreateDIBSection`.
+        unsafe {
+            std::ptr::write_bytes(bits.cast::<u8>(), 0, pixel_count * 4);
+        }
+        let old_bitmap = unsafe { SelectObject(mem_dc, hbitmap.into()) };
+        unsafe {
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+            let _ = TextOutW(mem_dc, 2, 2, utf16);
+            let _ = GdiFlush();
+        }
+
+        // SAFETY: GDI has flushed drawing to the DIB memory.
+        let slice = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
+        let mut min_x = canvas_w;
+        let mut min_y = canvas_h;
+        let mut max_x = -1_i32;
+        let mut max_y = -1_i32;
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                let idx = (y as usize * canvas_w as usize + x as usize) * 4;
+                let cov = slice[idx].max(slice[idx + 1]).max(slice[idx + 2]);
+                if cov > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        let result = if max_x >= min_x && max_y >= min_y {
+            let width = (max_x - min_x + 1) as usize;
+            let height = (max_y - min_y + 1) as usize;
+            let mut alpha = vec![0u8; width * height];
+            for row in 0..height {
+                for col in 0..width {
+                    let sx = (min_x + col as i32) as usize;
+                    let sy = (min_y + row as i32) as usize;
+                    let idx = (sy * canvas_w as usize + sx) * 4;
+                    alpha[row * width + col] =
+                        slice[idx].max(slice[idx + 1]).max(slice[idx + 2]);
+                }
+            }
+            let baseline_y = 2 + ascent;
+            let ymin = baseline_y - (max_y + 1);
+            let xmin = (min_x - 2).max(0);
+            Some((
+                GdiGlyphMetrics {
+                    xmin,
+                    ymin,
+                    width,
+                    height,
+                    advance_width: advance.max(width as f32),
+                },
+                alpha,
+            ))
+        } else {
+            None
+        };
+
+        unsafe {
+            SelectObject(mem_dc, old_bitmap);
+            let _ = DeleteObject(hbitmap.into());
+            SelectObject(mem_dc, old_font);
+            let _ = DeleteDC(mem_dc);
+        }
+        result
+    }
+
     fn has_glyph(&mut self, character: char) -> bool {
         if let Some(&cached) = self.has_glyph.get(&character) {
             return cached;
         }
         let mut buf = [0u16; 2];
         let encoded = character.encode_utf16(&mut buf);
-        if encoded.len() != 1 {
-            // BMP-only for GDI `GetGlyphIndicesW` fast path; emoji fall back cleanly.
-            self.has_glyph.insert(character, false);
-            return false;
-        }
-        let _ = self.ensure_font(15);
-        let mut index = [0u16; 1];
-        // SAFETY: `self.hdc` has a selected font and `buf` holds 1 UTF-16 unit + NUL.
-        let count = unsafe {
-            GetGlyphIndicesW(
-                self.hdc,
-                PCWSTR(buf.as_ptr()),
-                1,
-                index.as_mut_ptr(),
-                GGI_MARK_NONEXISTING_GLYPHS,
-            )
+        let exists = if encoded.len() == 1 {
+            let _ = self.ensure_font(15);
+            let mut index = [0u16; 1];
+            // SAFETY: `self.hdc` has a selected font and `buf` holds 1 UTF-16 unit.
+            let count = unsafe {
+                GetGlyphIndicesW(
+                    self.hdc,
+                    PCWSTR(buf.as_ptr()),
+                    1,
+                    index.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                )
+            };
+            count == 1 && index[0] != 0xFFFF
+        } else {
+            false
         };
-        let exists = count == 1 && index[0] != 0xFFFF;
-        self.has_glyph.insert(character, exists);
-        exists
+        let final_exists = if exists {
+            true
+        } else if is_emoji_codepoint(character) {
+            self.rasterize_emoji(character, 16).is_some()
+        } else {
+            false
+        };
+        self.has_glyph.insert(character, final_exists);
+        final_exists
     }
 
     fn rasterize(&mut self, character: char, size: f32) -> (GdiGlyphMetrics, Vec<u8>) {
@@ -181,10 +374,24 @@ impl GdiFontState {
         if let Some(entry) = self.glyphs.get(&(character, size_px)) {
             return entry.clone();
         }
-        if !self.has_glyph(character) || character as u32 > u32::from(u16::MAX) {
+        if !self.has_glyph(character) {
             let empty = (GdiGlyphMetrics::default(), Vec::new());
             self.glyphs.insert((character, size_px), empty.clone());
             return empty;
+        }
+        if character as u32 > u32::from(u16::MAX) || is_emoji_codepoint(character) {
+            if let Some(entry) = self.rasterize_emoji(character, size_px) {
+                if self.glyphs.len() > 2048 {
+                    self.glyphs.clear();
+                }
+                self.glyphs.insert((character, size_px), entry.clone());
+                return entry;
+            }
+            if character as u32 > u32::from(u16::MAX) {
+                let empty = (GdiGlyphMetrics::default(), Vec::new());
+                self.glyphs.insert((character, size_px), empty.clone());
+                return empty;
+            }
         }
         let _ = self.ensure_font(size_px);
         let identity = MAT2 {
@@ -289,6 +496,12 @@ impl Drop for GdiFontState {
                 let _ = DeleteObject(cached.hfont.into());
             }
         }
+        for (_, hfont) in self.emoji_fonts.drain() {
+            // SAFETY: each emoji HFONT is owned by `self`.
+            unsafe {
+                let _ = DeleteObject(hfont.into());
+            }
+        }
         if !self.hdc.is_invalid() {
             // SAFETY: memory DC is owned by `self`.
             unsafe {
@@ -296,6 +509,14 @@ impl Drop for GdiFontState {
             }
         }
     }
+}
+
+fn is_emoji_codepoint(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x231A..=0x23FA | 0x2600..=0x27BF | 0x2B50 | 0x2B55 | 0x1F300..=0x1FAFF
+    )
 }
 
 const fn fixed_one() -> windows::Win32::Graphics::Gdi::FIXED {

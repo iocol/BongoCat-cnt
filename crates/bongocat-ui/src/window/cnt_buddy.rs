@@ -9,15 +9,18 @@
 
 use super::*;
 use bongocat_cnt::{
-    BuddyConfig, BuddyStatus,
+    BuddyConfig, BuddyStatus, RelationshipSnapshot,
     hud::{format_number, format_offline_duration, format_time},
 };
 use gpui_kit::component::Sizable;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const PRESET_EMOJIS: [&str; 6] = ["👍", "❤️", "😂", "🔥", "🎉", "🐱"];
+
 #[derive(Default)]
 pub(crate) struct CntBuddyPageState {
     pub(crate) status: Option<BuddyStatus>,
+    pub(crate) relationship: RelationshipSnapshot,
     pub(crate) connecting: bool,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
@@ -25,6 +28,8 @@ pub(crate) struct CntBuddyPageState {
     pub(crate) room_id_input: Option<Entity<InputState>>,
     pub(crate) room_secret_input: Option<Entity<InputState>>,
     pub(crate) nickname_input: Option<Entity<InputState>>,
+    pub(crate) custom_emoji_input: Option<Entity<InputState>>,
+    pub(crate) invite_device_input: Option<Entity<InputState>>,
 }
 
 impl CntBuddyPageState {
@@ -38,6 +43,11 @@ impl CntBuddyPageState {
         let next_error = service.buddy.last_error();
         if self.error != next_error {
             self.error = next_error;
+            changed = true;
+        }
+        let next_relationship = service.buddy.relationship();
+        if self.relationship != next_relationship {
+            self.relationship = next_relationship;
             changed = true;
         }
         if let Ok(status) = service.buddy.get_status() {
@@ -103,6 +113,14 @@ impl CntBuddyPageState {
                 .placeholder("Nickname")
                 .default_value(cfg.nickname)
         }));
+        self.custom_emoji_input = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("自定义表情 (如 🎉)")
+                .default_value("🐱")
+        }));
+        self.invite_device_input = Some(cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入对方设备 ID")
+        }));
     }
 
     fn read_config(&self, cx: &App) -> BuddyConfig {
@@ -123,6 +141,15 @@ impl CntBuddyPageState {
 
 fn zh(language: SettingsLanguage) -> bool {
     matches!(language, SettingsLanguage::ChineseSimplified)
+}
+
+fn short_id(id: &str) -> String {
+    if id.chars().count() <= 14 {
+        id.to_owned()
+    } else {
+        let prefix: String = id.chars().take(12).collect();
+        format!("{prefix}...")
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -202,6 +229,11 @@ pub(super) fn content(
         "○ Disconnected".into()
     };
 
+    let own_device_id = service.buddy.device_id().to_owned();
+    let copy_device_id = own_device_id.clone();
+    let relationship = view.cnt_buddy.relationship.clone();
+    let any_online = peers.iter().any(|p| p.online);
+
     let status_badge = div()
         .rounded_md()
         .border_1()
@@ -210,24 +242,69 @@ pub(super) fn content(
         .px_3()
         .py_2()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
+        .gap_2()
         .child(
             div()
-                .text_sm()
-                .font_medium()
-                .text_color(tokens.text)
-                .child(status_label),
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(tokens.text)
+                        .child(status_label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(if is_zh {
+                            format!("设备 ID：{}", short_id(&own_device_id))
+                        } else {
+                            format!("Device ID: {}", short_id(&own_device_id))
+                        }),
+                ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(tokens.muted)
-                .child(if is_zh {
-                    format!("{} 位好友", peers.len())
-                } else {
-                    format!("{} peers", peers.len())
-                }),
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("cnt-buddy-copy-id")
+                        .label(if is_zh { "复制设备 ID" } else { "Copy ID" })
+                        .small()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            match bongocat_platform::write_clipboard_text(&copy_device_id) {
+                                Ok(()) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if is_zh {
+                                        "已复制设备 ID".to_owned()
+                                    } else {
+                                        "Device ID copied".to_owned()
+                                    });
+                                }
+                                Err(error) => {
+                                    view.cnt_buddy.error = Some(error.to_string());
+                                }
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(if is_zh {
+                            format!("{} 位好友", peers.len())
+                        } else {
+                            format!("{} peers", peers.len())
+                        }),
+                ),
         );
 
     let field_row = |label: &'static str, input: Option<Entity<InputState>>, secret: bool| {
@@ -391,10 +468,46 @@ pub(super) fn content(
                 }),
         );
     } else {
+        if any_online
+            && let Some(custom_input) = view.cnt_buddy.custom_emoji_input.clone()
+        {
+            peers_card = peers_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.muted)
+                                    .child(if is_zh { "自定义表情" } else { "Custom emoji" }),
+                            )
+                            .child(div().w(px(180.0)).child(Input::new(&custom_input))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted)
+                            .child(if is_zh {
+                                "连续点击表情可按点击节奏连发（如 👍 ×8）"
+                            } else {
+                                "Click repeatedly for QQ-style rhythm combo (e.g. 👍 ×8)"
+                            }),
+                    ),
+            );
+        }
+
         let now_secs = now_unix_secs();
-        for (idx, peer) in peers.into_iter().enumerate() {
+        for (idx, peer) in peers.iter().enumerate() {
             let remove_svc = service.clone();
             let remove_id = peer.client_id.clone();
+            let block_svc = service.clone();
+            let block_id = peer.client_id.clone();
             let badge_bg = if peer.online {
                 gpui_kit::hsla(142.0 / 360.0, 0.65, 0.36, 0.22)
             } else {
@@ -429,7 +542,283 @@ pub(super) fn content(
                 });
             }
 
-            peers_card = peers_card.child(
+            let mut action_row = div().flex().items_center().gap_1();
+            if connected {
+                action_row = action_row.child(
+                    Button::new(SharedString::from(format!("cnt-peer-block-{}", peer.client_id)))
+                        .label(if is_zh { "拉黑" } else { "Block" })
+                        .small()
+                        .danger()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let sink = block_svc.sink();
+                            match block_svc.buddy.block_device(&sink, block_id.clone()) {
+                                Ok(()) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if is_zh {
+                                        "已发送拉黑请求".to_owned()
+                                    } else {
+                                        "Block request sent".to_owned()
+                                    });
+                                    view.cnt_buddy.refresh_from(&block_svc);
+                                }
+                                Err(error) => view.cnt_buddy.error = Some(error),
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            action_row = action_row.child(
+                Button::new(SharedString::from(format!("cnt-peer-rm-{}", peer.client_id)))
+                    .label(if is_zh { "移除" } else { "Remove" })
+                    .small()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let sink = remove_svc.sink();
+                        if let Err(error) =
+                            remove_svc.buddy.remove_peer(&sink, remove_id.clone())
+                        {
+                            view.cnt_buddy.error = Some(error);
+                        } else {
+                            view.cnt_buddy.refresh_from(&remove_svc);
+                        }
+                        cx.notify();
+                    })),
+            );
+
+            let mut row_card = div()
+                .flex()
+                .flex_col()
+                .rounded_sm()
+                .bg(tokens.overlay)
+                .px_3()
+                .py_2()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(tokens.text)
+                                                .child(format!("{}. {}", idx + 1, peer.nickname)),
+                                        )
+                                        .child(
+                                            div()
+                                                .rounded_sm()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .bg(badge_bg)
+                                                .text_xs()
+                                                .text_color(badge_fg)
+                                                .child(if peer.online {
+                                                    if is_zh { "在线" } else { "Online" }
+                                                } else if is_zh {
+                                                    "离线"
+                                                } else {
+                                                    "Offline"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.muted)
+                                        .child(stats_line),
+                                ),
+                        )
+                        .child(action_row),
+                );
+
+            if peer.online && connected {
+                let mut react_row = div().flex().flex_wrap().items_center().gap_1();
+                for emoji in PRESET_EMOJIS {
+                    let react_svc = service.clone();
+                    let target_id = peer.client_id.clone();
+                    let peer_nick = peer.nickname.clone();
+                    let emoji_owned = emoji.to_owned();
+                    react_row = react_row.child(
+                        Button::new(SharedString::from(format!(
+                            "cnt-react-{}-{emoji}",
+                            peer.client_id
+                        )))
+                        .label(emoji)
+                        .small()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            match react_svc
+                                .buddy
+                                .send_reaction(target_id.clone(), emoji_owned.clone())
+                            {
+                                Ok(combo) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if combo >= 2 {
+                                        if is_zh {
+                                            format!("已向 {peer_nick} 连发 {emoji_owned} ×{combo}")
+                                        } else {
+                                            format!("Sent {emoji_owned} ×{combo} to {peer_nick}")
+                                        }
+                                    } else if is_zh {
+                                        format!("已向 {peer_nick} 发送 {emoji_owned}")
+                                    } else {
+                                        format!("Sent {emoji_owned} to {peer_nick}")
+                                    });
+                                }
+                                Err(error) => {
+                                    view.cnt_buddy.notice = None;
+                                    view.cnt_buddy.error = Some(error);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let custom_svc = service.clone();
+                let custom_target = peer.client_id.clone();
+                let custom_nick = peer.nickname.clone();
+                react_row = react_row.child(
+                    Button::new(SharedString::from(format!(
+                        "cnt-react-custom-{}",
+                        peer.client_id
+                    )))
+                    .label(if is_zh { "发自定义" } else { "Send Custom" })
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let emoji = view
+                            .cnt_buddy
+                            .custom_emoji_input
+                            .as_ref()
+                            .map(|input| input.read(cx).value().to_string())
+                            .unwrap_or_default();
+                        match custom_svc
+                            .buddy
+                            .send_reaction(custom_target.clone(), emoji.clone())
+                        {
+                            Ok(combo) => {
+                                view.cnt_buddy.error = None;
+                                view.cnt_buddy.notice = Some(if combo >= 2 {
+                                    if is_zh {
+                                        format!("已向 {custom_nick} 连发 {} ×{combo}", emoji.trim())
+                                    } else {
+                                        format!("Sent {} ×{combo} to {custom_nick}", emoji.trim())
+                                    }
+                                } else if is_zh {
+                                    format!("已向 {custom_nick} 发送 {}", emoji.trim())
+                                } else {
+                                    format!("Sent {} to {custom_nick}", emoji.trim())
+                                });
+                            }
+                            Err(error) => {
+                                view.cnt_buddy.notice = None;
+                                view.cnt_buddy.error = Some(error);
+                            }
+                        }
+                        cx.notify();
+                    })),
+                );
+                row_card = row_card.child(react_row);
+            }
+
+            peers_card = peers_card.child(row_card);
+        }
+    }
+
+    let peer_name_for = |device_id: &str| -> String {
+        peers
+            .iter()
+            .find(|p| p.client_id == device_id)
+            .map(|p| format!("{} ({})", p.nickname, short_id(device_id)))
+            .unwrap_or_else(|| short_id(device_id))
+    };
+
+    let invite_svc = service.clone();
+    let mut rel_card = div()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(if is_zh {
+                    "好友关系与黑名单"
+                } else {
+                    "Relationships & Blocklist"
+                }),
+        );
+
+    if let Some(invite_input) = view.cnt_buddy.invite_device_input.clone() {
+        rel_card = rel_card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(Input::new(&invite_input).disabled(!connected)))
+                .child(
+                    Button::new("cnt-rel-invite-send")
+                        .label(if is_zh { "发送好友邀请" } else { "Send Invite" })
+                        .small()
+                        .primary()
+                        .disabled(!connected)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let target = view
+                                .cnt_buddy
+                                .invite_device_input
+                                .as_ref()
+                                .map(|input| input.read(cx).value().to_string())
+                                .unwrap_or_default();
+                            match invite_svc.buddy.request_friend(target.clone()) {
+                                Ok(()) => {
+                                    view.cnt_buddy.error = None;
+                                    view.cnt_buddy.notice = Some(if is_zh {
+                                        format!("已发送好友邀请：{}", short_id(target.trim()))
+                                    } else {
+                                        format!("Invite sent: {}", short_id(target.trim()))
+                                    });
+                                }
+                                Err(error) => {
+                                    view.cnt_buddy.notice = None;
+                                    view.cnt_buddy.error = Some(error);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    if !relationship.incoming_invites.is_empty() {
+        rel_card = rel_card.child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(tokens.muted)
+                .child(if is_zh { "收到的邀请" } else { "Incoming Invites" }),
+        );
+        for dev_id in relationship.incoming_invites {
+            let accept_svc = service.clone();
+            let accept_id = dev_id.clone();
+            let blk_svc = service.clone();
+            let blk_id = dev_id.clone();
+            rel_card = rel_card.child(
                 div()
                     .flex()
                     .items_center()
@@ -437,62 +826,188 @@ pub(super) fn content(
                     .rounded_sm()
                     .bg(tokens.overlay)
                     .px_3()
-                    .py_2()
+                    .py_1p5()
                     .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(tokens.text)
-                                            .child(format!("{}. {}", idx + 1, peer.nickname)),
-                                    )
-                                    .child(
-                                        div()
-                                            .rounded_sm()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .bg(badge_bg)
-                                            .text_xs()
-                                            .text_color(badge_fg)
-                                            .child(if peer.online {
-                                                if is_zh { "在线" } else { "Online" }
-                                            } else if is_zh {
-                                                "离线"
-                                            } else {
-                                                "Offline"
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.muted)
-                                    .child(stats_line),
-                            ),
+                            .text_xs()
+                            .text_color(tokens.text)
+                            .child(peer_name_for(&dev_id)),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("cnt-peer-rm-{}", peer.client_id)))
-                            .label(if is_zh { "移除" } else { "Remove" })
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("cnt-inv-acc-{dev_id}")))
+                                    .label(if is_zh { "接受" } else { "Accept" })
+                                    .small()
+                                    .primary()
+                                    .disabled(!connected)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Err(error) =
+                                            accept_svc.buddy.accept_friend(accept_id.clone())
+                                        {
+                                            view.cnt_buddy.error = Some(error);
+                                        } else {
+                                            view.cnt_buddy.error = None;
+                                            view.cnt_buddy.notice = Some(if is_zh {
+                                                "已接受好友邀请".to_owned()
+                                            } else {
+                                                "Friend invite accepted".to_owned()
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("cnt-inv-blk-{dev_id}")))
+                                    .label(if is_zh { "拉黑" } else { "Block" })
+                                    .small()
+                                    .danger()
+                                    .disabled(!connected)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        let sink = blk_svc.sink();
+                                        if let Err(error) =
+                                            blk_svc.buddy.block_device(&sink, blk_id.clone())
+                                        {
+                                            view.cnt_buddy.error = Some(error);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    if !relationship.outgoing_invites.is_empty() {
+        rel_card = rel_card.child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(tokens.muted)
+                .child(if is_zh { "已发出的邀请" } else { "Outgoing Invites" }),
+        );
+        for dev_id in relationship.outgoing_invites {
+            rel_card = rel_card.child(
+                div()
+                    .rounded_sm()
+                    .bg(tokens.overlay)
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(tokens.muted)
+                    .child(peer_name_for(&dev_id)),
+            );
+        }
+    }
+
+    if !relationship.friends.is_empty() {
+        rel_card = rel_card.child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(tokens.muted)
+                .child(if is_zh { "已授权好友" } else { "Authorized Friends" }),
+        );
+        for dev_id in relationship.friends {
+            let rm_svc = service.clone();
+            let rm_id = dev_id.clone();
+            let blk_svc = service.clone();
+            let blk_id = dev_id.clone();
+            rel_card = rel_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded_sm()
+                    .bg(tokens.overlay)
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text)
+                            .child(peer_name_for(&dev_id)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("cnt-fr-rm-{dev_id}")))
+                                    .label(if is_zh { "解除好友" } else { "Unfriend" })
+                                    .small()
+                                    .disabled(!connected)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Err(error) =
+                                            rm_svc.buddy.remove_friend(rm_id.clone())
+                                        {
+                                            view.cnt_buddy.error = Some(error);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("cnt-fr-blk-{dev_id}")))
+                                    .label(if is_zh { "拉黑" } else { "Block" })
+                                    .small()
+                                    .danger()
+                                    .disabled(!connected)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        let sink = blk_svc.sink();
+                                        if let Err(error) =
+                                            blk_svc.buddy.block_device(&sink, blk_id.clone())
+                                        {
+                                            view.cnt_buddy.error = Some(error);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    if !relationship.blocked.is_empty() {
+        rel_card = rel_card.child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(tokens.muted)
+                .child(if is_zh { "已拉黑设备" } else { "Blocked Devices" }),
+        );
+        for dev_id in relationship.blocked {
+            let unblk_svc = service.clone();
+            let unblk_id = dev_id.clone();
+            rel_card = rel_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded_sm()
+                    .bg(tokens.overlay)
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text)
+                            .child(short_id(&dev_id)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cnt-unblk-{dev_id}")))
+                            .label(if is_zh { "解除拉黑" } else { "Unblock" })
                             .small()
-                            .danger()
+                            .disabled(!connected)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                let sink = remove_svc.sink();
                                 if let Err(error) =
-                                    remove_svc.buddy.remove_peer(&sink, remove_id.clone())
+                                    unblk_svc.buddy.unblock_device(unblk_id.clone())
                                 {
                                     view.cnt_buddy.error = Some(error);
-                                } else {
-                                    view.cnt_buddy.refresh_from(&remove_svc);
                                 }
                                 cx.notify();
                             })),
@@ -507,7 +1022,8 @@ pub(super) fn content(
         .gap_3()
         .child(status_badge)
         .child(form_card)
-        .child(peers_card);
+        .child(peers_card)
+        .child(rel_card);
 
     if let Some(notice) = &view.cnt_buddy.notice {
         root = root.child(

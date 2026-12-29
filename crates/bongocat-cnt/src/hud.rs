@@ -1,7 +1,91 @@
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
+use std::time::{Duration, Instant};
 
-use crate::buddy::PeerInfo;
+use crate::buddy::{BuddyReaction, PeerInfo};
 use crate::stats::{StatsSnapshot, StatsSummary};
+
+/// A single scheduled reaction beat for QQ-style combo playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionBeat {
+    pub from_client_id: String,
+    pub from_nickname: String,
+    pub emoji: String,
+    pub combo: u16,
+    pub play_at: Instant,
+}
+
+/// Expands an incoming `BuddyReaction` (single tap, clumped old-server packet,
+/// or coalesced `rhythm_ms` burst) into timed beats that replay the sender's click rhythm.
+pub fn schedule_reaction_beats(
+    reaction: &BuddyReaction,
+    anchor: Option<(&str, &str, u16, Instant)>,
+    now: Instant,
+) -> Vec<ReactionBeat> {
+    let (prev_combo, mut cursor, has_anchor) = match anchor {
+        Some((id, emoji, combo, last_time))
+            if id == reaction.from_client_id
+                && emoji == reaction.emoji
+                && now.saturating_duration_since(last_time) <= Duration::from_secs(3) =>
+        {
+            (combo, last_time, true)
+        }
+        _ => (0, now, false),
+    };
+
+    if !reaction.rhythm_ms.is_empty() {
+        let len = reaction.rhythm_ms.len() as u16;
+        let mut next_combo = reaction
+            .combo
+            .saturating_sub(len.saturating_sub(1))
+            .max(prev_combo.saturating_add(1))
+            .max(1);
+        let mut beats = Vec::with_capacity(reaction.rhythm_ms.len());
+        for (idx, &raw_delay) in reaction.rhythm_ms.iter().enumerate() {
+            let play_at = if idx == 0 && !has_anchor {
+                now
+            } else {
+                let delay = u64::from(raw_delay.clamp(80, 1500));
+                cursor = (cursor + Duration::from_millis(delay)).max(now);
+                cursor
+            };
+            beats.push(ReactionBeat {
+                from_client_id: reaction.from_client_id.clone(),
+                from_nickname: reaction.from_nickname.clone(),
+                emoji: reaction.emoji.clone(),
+                combo: next_combo.min(999),
+                play_at,
+            });
+            next_combo = next_combo.saturating_add(1);
+        }
+        return beats;
+    }
+
+    let next_combo = if reaction.combo > 1 {
+        reaction.combo.max(prev_combo.saturating_add(1)).min(999)
+    } else if has_anchor {
+        prev_combo.saturating_add(1).min(999)
+    } else {
+        1
+    };
+    let play_at = if has_anchor {
+        let delay = if reaction.gap_ms > 0 {
+            u64::from(reaction.gap_ms.clamp(100, 1500))
+        } else {
+            160
+        };
+        (cursor + Duration::from_millis(delay)).max(now)
+    } else {
+        now
+    };
+
+    vec![ReactionBeat {
+        from_client_id: reaction.from_client_id.clone(),
+        from_nickname: reaction.from_nickname.clone(),
+        emoji: reaction.emoji.clone(),
+        combo: next_combo,
+        play_at,
+    }]
+}
 
 /// Formats the compact single-line capsule text shown on the pet window.
 pub fn format_pill_text(summary: &StatsSummary, is_gamepad: bool) -> String {
@@ -104,7 +188,7 @@ pub fn build_calendar_month(snapshot: &StatsSnapshot, year: i32, month: u32) -> 
     let first = NaiveDate::from_ymd_opt(year, month, 1)
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid fallback date"));
     let start_offset = i64::from(first.weekday().num_days_from_sunday());
-    let grid_start = first - Duration::days(start_offset);
+    let grid_start = first - ChronoDuration::days(start_offset);
     let today = Local::now().date_naive();
 
     let mut cells = Vec::with_capacity(42);
@@ -116,7 +200,7 @@ pub fn build_calendar_month(snapshot: &StatsSnapshot, year: i32, month: u32) -> 
     let mut days_with_record = 0_usize;
 
     for offset in 0..42_i64 {
-        let date = grid_start + Duration::days(offset);
+        let date = grid_start + ChronoDuration::days(offset);
         let in_month = date.year() == year && date.month() == month;
         let date_str = date.format("%Y-%m-%d").to_string();
         let (keys, clicks, active, gamepad_presses, gamepad_stick_seconds) = if date == today {
@@ -305,5 +389,63 @@ mod tests {
         assert_eq!(format_offline_duration(0, 3665, false), "1h1m");
         assert_eq!(format_offline_duration(0, 90_000, true), "1天1小时");
         assert_eq!(format_offline_duration(0, 90_000, false), "1d1h");
+    }
+
+    #[test]
+    fn old_server_clumped_reactions_pace_at_least_160ms_apart() {
+        let base = Instant::now();
+        let mut scheduled = Vec::new();
+        for _ in 0..5 {
+            let rx = BuddyReaction {
+                from_client_id: "alice".into(),
+                from_nickname: "Alice".into(),
+                emoji: "👍".into(),
+                received_at: 0,
+                combo: 1,
+                gap_ms: 0,
+                rhythm_ms: Vec::new(),
+            };
+            let anchor = scheduled.last().map(|b: &ReactionBeat| {
+                (
+                    b.from_client_id.as_str(),
+                    b.emoji.as_str(),
+                    b.combo,
+                    b.play_at,
+                )
+            });
+            scheduled.extend(schedule_reaction_beats(&rx, anchor, base));
+        }
+        assert_eq!(scheduled.len(), 5);
+        assert_eq!(
+            scheduled.iter().map(|b| b.combo).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        for pair in scheduled.windows(2) {
+            assert!(pair[1].play_at.duration_since(pair[0].play_at) >= Duration::from_millis(160));
+        }
+    }
+
+    #[test]
+    fn coalesced_rhythm_burst_replays_exact_intervals_up_to_combo_8() {
+        let base = Instant::now();
+        let rx = BuddyReaction {
+            from_client_id: "alice".into(),
+            from_nickname: "Alice".into(),
+            emoji: "👍".into(),
+            received_at: 0,
+            combo: 8,
+            gap_ms: 420,
+            rhythm_ms: vec![150, 150, 420],
+        };
+        let beats = schedule_reaction_beats(
+            &rx,
+            Some(("alice", "👍", 5, base)),
+            base,
+        );
+        assert_eq!(beats.len(), 3);
+        assert_eq!(beats.iter().map(|b| b.combo).collect::<Vec<_>>(), vec![6, 7, 8]);
+        assert_eq!(beats[0].play_at.duration_since(base), Duration::from_millis(150));
+        assert_eq!(beats[1].play_at.duration_since(beats[0].play_at), Duration::from_millis(150));
+        assert_eq!(beats[2].play_at.duration_since(beats[1].play_at), Duration::from_millis(420));
     }
 }

@@ -10,7 +10,10 @@ pub mod hud;
 pub mod paths;
 pub mod stats;
 
-pub use buddy::{BuddyConfig, BuddyReaction, BuddyState, BuddyStatus, PeerInfo, TodayStats};
+pub use buddy::{
+    BuddyConfig, BuddyReaction, BuddyState, BuddyStatus, PeerInfo, RelationshipSnapshot,
+    TodayStats,
+};
 pub use events::{CntEvent, CntEventSink, noop_sink};
 pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
 pub use paths::CntPaths;

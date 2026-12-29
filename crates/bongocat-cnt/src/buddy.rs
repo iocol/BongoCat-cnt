@@ -25,11 +25,16 @@ use crate::stats::StatsState;
 const ONLINE_TIMEOUT_SECS: u64 = 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
-const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+const SOCKET_ACTIVE_POLL_TIMEOUT: Duration = Duration::from_millis(25);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const STATS_PUSH_INTERVAL: Duration = Duration::from_secs(2);
+const REACTION_MIN_SEND_INTERVAL: Duration = Duration::from_millis(125);
+const REACTION_COMBO_WINDOW: Duration = Duration::from_millis(2500);
+const MAX_RHYTHM_ENTRIES: usize = 16;
 const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const MAX_PENDING_REACTIONS: usize = 32;
+const MAX_OUTBOUND_COMMANDS: usize = 64;
 const PROTOCOL_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,12 +70,87 @@ pub struct BuddyStatus {
     pub peers: Vec<PeerInfo>,
 }
 
+const fn default_combo() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuddyReaction {
     pub from_client_id: String,
     pub from_nickname: String,
     pub emoji: String,
     pub received_at: u64,
+    #[serde(default = "default_combo")]
+    pub combo: u16,
+    #[serde(default)]
+    pub gap_ms: u16,
+    #[serde(default)]
+    pub rhythm_ms: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SenderComboTracker {
+    last_target: String,
+    last_emoji: String,
+    combo: u16,
+    last_tap: Option<Instant>,
+}
+
+impl SenderComboTracker {
+    fn record_tap(&mut self, target: &str, emoji: &str, now: Instant) -> (u16, u16) {
+        let same_streak = self.last_target == target
+            && self.last_emoji == emoji
+            && self
+                .last_tap
+                .is_some_and(|prev| now.saturating_duration_since(prev) <= REACTION_COMBO_WINDOW);
+        if same_streak {
+            let elapsed_ms = self
+                .last_tap
+                .map(|prev| now.saturating_duration_since(prev).as_millis())
+                .unwrap_or(0)
+                .clamp(60, 2500) as u16;
+            self.combo = self.combo.saturating_add(1).min(999);
+            self.last_tap = Some(now);
+            (self.combo, elapsed_ms)
+        } else {
+            self.last_target = target.to_owned();
+            self.last_emoji = emoji.to_owned();
+            self.combo = 1;
+            self.last_tap = Some(now);
+            (1, 0)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.last_target.clear();
+        self.last_emoji.clear();
+        self.combo = 0;
+        self.last_tap = None;
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelationshipSnapshot {
+    pub friends: Vec<String>,
+    pub incoming_invites: Vec<String>,
+    pub outgoing_invites: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum OutboundCommand {
+    Reaction {
+        to_client_id: String,
+        emoji: String,
+        combo: u16,
+        gap_ms: u16,
+        rhythm_ms: Vec<u16>,
+    },
+    FriendRequest { device_id: String },
+    FriendAccept { device_id: String },
+    FriendRemove { device_id: String },
+    BlockDevice { device_id: String },
+    UnblockDevice { device_id: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,6 +227,9 @@ struct InnerState {
     peers: HashMap<String, PeerInfo>,
     hidden_peers: HashSet<String>,
     pending_reactions: VecDeque<BuddyReaction>,
+    relationship: RelationshipSnapshot,
+    outbound: VecDeque<OutboundCommand>,
+    combo_tracker: SenderComboTracker,
     last_error: Option<String>,
 }
 
@@ -195,6 +278,9 @@ impl BuddyState {
                 peers: HashMap::new(),
                 hidden_peers: HashSet::new(),
                 pending_reactions: VecDeque::new(),
+                relationship: RelationshipSnapshot::default(),
+                outbound: VecDeque::new(),
+                combo_tracker: SenderComboTracker::default(),
                 last_error: None,
             })),
             stats,
@@ -484,6 +570,9 @@ impl BuddyState {
             inner.peers.clear();
             inner.hidden_peers.clear();
             inner.pending_reactions.clear();
+            inner.relationship = RelationshipSnapshot::default();
+            inner.outbound.clear();
+            inner.combo_tracker.clear();
             inner.last_error = None;
             sink(CntEvent::BuddyStatus(make_status(&inner)));
         }
@@ -498,6 +587,8 @@ impl BuddyState {
             inner.enabled = false;
             inner.connected = false;
             inner.client_id = None;
+            inner.outbound.clear();
+            inner.combo_tracker.clear();
             inner.last_error = None;
             for peer in inner.peers.values_mut() {
                 peer.online = false;
@@ -549,6 +640,139 @@ impl BuddyState {
     pub fn take_reactions(&self) -> Result<Vec<BuddyReaction>, String> {
         let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
         Ok(inner.pending_reactions.drain(..).collect())
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.identity.device_id
+    }
+
+    pub fn relationship(&self) -> RelationshipSnapshot {
+        self.inner
+            .lock()
+            .map(|inner| inner.relationship.clone())
+            .unwrap_or_default()
+    }
+
+    fn queue_command(&self, command: OutboundCommand) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+        if !inner.connected {
+            return Err("尚未连接到好友服务器".into());
+        }
+        if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+            inner.outbound.pop_front();
+        }
+        inner.outbound.push_back(command);
+        Ok(())
+    }
+
+    pub fn send_reaction(&self, to_client_id: String, emoji: String) -> Result<u16, String> {
+        let target = validate_target_id(&to_client_id)?;
+        let emoji = validate_emoji(&emoji)?;
+        if target == self.identity.device_id {
+            return Err("不能给自己发送表情".into());
+        }
+        let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+        if !inner.connected {
+            return Err("尚未连接到好友服务器".into());
+        }
+        let (combo, gap_ms) = inner
+            .combo_tracker
+            .record_tap(&target, &emoji, Instant::now());
+
+        if let Some(OutboundCommand::Reaction {
+            to_client_id: prev_target,
+            emoji: prev_emoji,
+            combo: prev_combo,
+            gap_ms: prev_gap,
+            rhythm_ms,
+        }) = inner.outbound.back_mut()
+            && *prev_target == target
+            && *prev_emoji == emoji
+        {
+            *prev_combo = combo;
+            *prev_gap = gap_ms;
+            if rhythm_ms.len() < MAX_RHYTHM_ENTRIES {
+                rhythm_ms.push(gap_ms);
+            }
+            return Ok(combo);
+        }
+
+        if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+            inner.outbound.pop_front();
+        }
+        let initial_rhythm = if gap_ms > 0 {
+            vec![gap_ms]
+        } else {
+            Vec::new()
+        };
+        inner.outbound.push_back(OutboundCommand::Reaction {
+            to_client_id: target,
+            emoji,
+            combo,
+            gap_ms,
+            rhythm_ms: initial_rhythm,
+        });
+        Ok(combo)
+    }
+
+    pub fn request_friend(&self, device_id: String) -> Result<(), String> {
+        let target = validate_target_id(&device_id)?;
+        if target == self.identity.device_id {
+            return Err("不能向自己发送好友邀请".into());
+        }
+        self.queue_command(OutboundCommand::FriendRequest { device_id: target })
+    }
+
+    pub fn accept_friend(&self, device_id: String) -> Result<(), String> {
+        let target = validate_target_id(&device_id)?;
+        self.queue_command(OutboundCommand::FriendAccept { device_id: target })
+    }
+
+    pub fn remove_friend(&self, device_id: String) -> Result<(), String> {
+        let target = validate_target_id(&device_id)?;
+        self.queue_command(OutboundCommand::FriendRemove { device_id: target })
+    }
+
+    pub fn block_device(&self, sink: &CntEventSink, device_id: String) -> Result<(), String> {
+        let target = validate_target_id(&device_id)?;
+        if target == self.identity.device_id {
+            return Err("不能拉黑自己的设备".into());
+        }
+        let peers = {
+            let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+            if !inner.connected {
+                return Err("尚未连接到好友服务器".into());
+            }
+            if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+                inner.outbound.pop_front();
+            }
+            inner
+                .outbound
+                .push_back(OutboundCommand::BlockDevice {
+                    device_id: target.clone(),
+                });
+            inner.hidden_peers.insert(target.clone());
+            inner.peers.remove(&target);
+            make_status(&inner).peers
+        };
+        sink(CntEvent::BuddyPeers(peers));
+        Ok(())
+    }
+
+    pub fn unblock_device(&self, device_id: String) -> Result<(), String> {
+        let target = validate_target_id(&device_id)?;
+        let mut inner = self.inner.lock().map_err(|_| "好友状态锁异常".to_string())?;
+        if !inner.connected {
+            return Err("尚未连接到好友服务器".into());
+        }
+        inner.hidden_peers.remove(&target);
+        if inner.outbound.len() >= MAX_OUTBOUND_COMMANDS {
+            inner.outbound.pop_front();
+        }
+        inner
+            .outbound
+            .push_back(OutboundCommand::UnblockDevice { device_id: target });
+        Ok(())
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -796,6 +1020,8 @@ fn run_connected_socket(
         .unwrap_or_else(Instant::now);
     let mut last_stats_moment: Option<Instant> = None;
     let mut last_stats: Option<TodayStats> = None;
+    let mut last_reaction_sent: Option<Instant> = None;
+    let mut active_timeout = false;
 
     while !cancel.load(Ordering::SeqCst) {
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
@@ -830,17 +1056,118 @@ fn run_connected_socket(
             last_stats_moment = Some(Instant::now());
         }
 
+        let can_send_reaction = last_reaction_sent
+            .is_none_or(|sent| sent.elapsed() >= REACTION_MIN_SEND_INTERVAL);
+        let (outbound_commands, has_pending_reaction) = inner
+            .lock()
+            .ok()
+            .map(|mut state| {
+                if state.generation != generation {
+                    return (Vec::new(), false);
+                }
+                let mut ready = Vec::new();
+                let mut deferred = VecDeque::new();
+                let mut reaction_slot_used = !can_send_reaction;
+                while let Some(cmd) = state.outbound.pop_front() {
+                    if matches!(cmd, OutboundCommand::Reaction { .. }) {
+                        if !reaction_slot_used {
+                            ready.push(cmd);
+                            reaction_slot_used = true;
+                        } else {
+                            deferred.push_back(cmd);
+                        }
+                    } else {
+                        ready.push(cmd);
+                    }
+                }
+                let pending_reaction = deferred
+                    .iter()
+                    .any(|cmd| matches!(cmd, OutboundCommand::Reaction { .. }));
+                state.outbound = deferred;
+                (ready, pending_reaction)
+            })
+            .unwrap_or_default();
+
+        for command in outbound_commands {
+            let payload = match command {
+                OutboundCommand::Reaction {
+                    to_client_id,
+                    emoji,
+                    combo,
+                    gap_ms,
+                    rhythm_ms,
+                } => {
+                    last_reaction_sent = Some(Instant::now());
+                    serde_json::json!({
+                        "type": "reaction",
+                        "version": PROTOCOL_VERSION,
+                        "to_client_id": to_client_id,
+                        "emoji": emoji,
+                        "combo": combo,
+                        "gap_ms": gap_ms,
+                        "rhythm_ms": rhythm_ms,
+                    })
+                }
+                OutboundCommand::FriendRequest { device_id } => serde_json::json!({
+                    "type": "friend_request",
+                    "version": PROTOCOL_VERSION,
+                    "deviceId": device_id,
+                }),
+                OutboundCommand::FriendAccept { device_id } => serde_json::json!({
+                    "type": "friend_accept",
+                    "version": PROTOCOL_VERSION,
+                    "deviceId": device_id,
+                }),
+                OutboundCommand::FriendRemove { device_id } => serde_json::json!({
+                    "type": "friend_remove",
+                    "version": PROTOCOL_VERSION,
+                    "deviceId": device_id,
+                }),
+                OutboundCommand::BlockDevice { device_id } => serde_json::json!({
+                    "type": "block_device",
+                    "version": PROTOCOL_VERSION,
+                    "deviceId": device_id,
+                }),
+                OutboundCommand::UnblockDevice { device_id } => serde_json::json!({
+                    "type": "unblock_device",
+                    "version": PROTOCOL_VERSION,
+                    "deviceId": device_id,
+                }),
+            };
+            socket
+                .send(Message::Text(payload.to_string()))
+                .map_err(|error| format!("发送好友消息失败: {error}"))?;
+        }
+
+        let want_active_timeout = has_pending_reaction
+            || last_reaction_sent
+                .is_some_and(|sent| sent.elapsed() < Duration::from_secs(3));
+        if want_active_timeout != active_timeout {
+            let next_timeout = if want_active_timeout {
+                SOCKET_ACTIVE_POLL_TIMEOUT
+            } else {
+                SOCKET_POLL_TIMEOUT
+            };
+            let _ = set_socket_timeouts(socket, next_timeout);
+            active_timeout = want_active_timeout;
+        }
+
+        let mut received_message = false;
         match socket.read() {
             Ok(Message::Text(text)) => {
+                received_message = true;
                 handle_server_message(sink, inner, generation, text.as_str());
             }
             Ok(Message::Close(_)) => return Ok(()),
             Ok(Message::Ping(payload)) => {
+                received_message = true;
                 socket
                     .send(Message::Pong(payload))
                     .map_err(|error| format!("回复好友服务器 Ping 失败: {error}"))?;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                received_message = true;
+            }
             Err(tungstenite::Error::Io(error))
                 if matches!(
                     error.kind(),
@@ -850,7 +1177,9 @@ fn run_connected_socket(
                 ) => {}
             Err(error) => return Err(format!("好友连接中断: {error}")),
         }
-        thread::sleep(Duration::from_millis(20));
+        if received_message {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     let _ = socket.close(None);
@@ -889,6 +1218,7 @@ fn publish_disconnected(
         }
         state.connected = false;
         state.client_id = None;
+        state.outbound.clear();
         for peer in state.peers.values_mut() {
             peer.online = false;
         }
@@ -1044,11 +1374,36 @@ fn handle_server_message(
             if emoji.is_empty() || emoji.chars().count() > 16 {
                 return;
             }
+            let combo = message
+                .get("combo")
+                .and_then(|value| value.as_u64())
+                .map(|v| v.clamp(1, 999) as u16)
+                .unwrap_or(1);
+            let gap_ms = message
+                .get("gap_ms")
+                .and_then(|value| value.as_u64())
+                .map(|v| v.min(5000) as u16)
+                .unwrap_or(0);
+            let rhythm_ms = message
+                .get("rhythm_ms")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_u64())
+                        .take(MAX_RHYTHM_ENTRIES)
+                        .map(|v| v.min(5000) as u16)
+                        .collect()
+                })
+                .unwrap_or_default();
             let reaction = BuddyReaction {
                 from_client_id: from_client_id.to_string(),
                 from_nickname: from_nickname.to_string(),
                 emoji: emoji.to_string(),
                 received_at: now_secs(),
+                combo,
+                gap_ms,
+                rhythm_ms,
             };
             let accepted = inner.lock().ok().is_some_and(|mut state| {
                 if state.generation != generation {
@@ -1067,22 +1422,89 @@ fn handle_server_message(
                 sink(CntEvent::BuddyReaction(reaction));
             }
         }
+        Some("friends_update") => {
+            let Some(rel) = message.get("relationship") else {
+                return;
+            };
+            let parse_list = |key: &str| -> Vec<String> {
+                rel.get(key)
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let snapshot = RelationshipSnapshot {
+                friends: parse_list("friends"),
+                incoming_invites: parse_list("incomingInvites"),
+                outgoing_invites: parse_list("outgoingInvites"),
+                blocked: parse_list("blocked"),
+            };
+            let updated = inner.lock().ok().is_some_and(|mut state| {
+                if state.generation != generation {
+                    return false;
+                }
+                state.relationship = snapshot.clone();
+                true
+            });
+            if updated {
+                sink(CntEvent::BuddyRelationship(snapshot));
+            }
+        }
+        Some("reaction_ack" | "relationship_ack") => {
+            if let Ok(mut state) = inner.lock()
+                && state.generation == generation
+            {
+                state.last_error = None;
+            }
+        }
         Some("error") => {
             let error = message
                 .get("message")
                 .and_then(|value| value.as_str())
                 .unwrap_or("好友服务器返回错误");
-            if inner
-                .lock()
-                .ok()
-                .is_some_and(|state| state.generation == generation)
-            {
+            let accepted = inner.lock().ok().is_some_and(|mut state| {
+                if state.generation != generation {
+                    return false;
+                }
+                state.last_error = Some(error.to_owned());
+                true
+            });
+            if accepted {
                 sink(CntEvent::BuddyError(error.to_owned()));
             }
         }
-        Some("heartbeat_ack" | "push_stats_ack" | "friends_update") | None => {}
+        Some("heartbeat_ack" | "push_stats_ack") | None => {}
         _ => {}
     }
+}
+
+fn validate_emoji(emoji: &str) -> Result<String, String> {
+    let trimmed = emoji.trim();
+    if trimmed.is_empty() {
+        return Err("表情不能为空".into());
+    }
+    if trimmed.len() > 64 || trimmed.chars().count() > 16 {
+        return Err("表情内容过长".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("表情不能包含控制字符".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_target_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("目标设备编号不能为空".into());
+    }
+    if trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return Err("目标设备编号无效".into());
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_today(value: Option<&serde_json::Value>) -> TodayStats {
@@ -1326,5 +1748,234 @@ mod tests {
         assert_eq!(draft.nickname, "Cat");
         validate_draft_config(&draft).unwrap();
         assert!(validate_config(&draft).is_err());
+    }
+
+    #[test]
+    fn emoji_and_target_validation_matches_relay_rules() {
+        assert_eq!(validate_emoji(" 👍 ").unwrap(), "👍");
+        assert_eq!(validate_emoji("🐱").unwrap(), "🐱");
+        assert!(validate_emoji("   ").is_err());
+        assert!(validate_emoji("a\nb").is_err());
+        assert!(validate_emoji(&"a".repeat(17)).is_err());
+
+        assert_eq!(validate_target_id(" dev-123 ").unwrap(), "dev-123");
+        assert!(validate_target_id("").is_err());
+        assert!(validate_target_id("bad\x00id").is_err());
+        assert!(validate_target_id(&"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn mock_relay_roundtrip_sends_reactions_relationships_and_surfaces_errors() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx_seen, rx_seen) = std::sync::mpsc::channel::<serde_json::Value>();
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+
+        let server_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "challenge",
+                    "version": 2,
+                    "challenge": "test-challenge",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+            let auth: serde_json::Value =
+                serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
+            let device_id = auth["deviceId"].as_str().unwrap().to_owned();
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "welcome",
+                    "version": 2,
+                    "clientId": device_id,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "friends_update",
+                    "relationship": {
+                        "friends": ["peer-a"],
+                        "incomingInvites": ["peer-b"],
+                        "outgoingInvites": [],
+                        "blocked": [],
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+            let mut handled = 0;
+            while handled < 6 {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    break;
+                };
+                let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match msg["type"].as_str() {
+                    Some("heartbeat") => {
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "heartbeat_ack"}).to_string(),
+                        ))
+                        .unwrap();
+                    }
+                    Some("push_stats") => {
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "push_stats_ack"}).to_string(),
+                        ))
+                        .unwrap();
+                    }
+                    Some("reaction") => {
+                        let _ = tx_seen.send(msg);
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "reaction_ack"}).to_string(),
+                        ))
+                        .unwrap();
+                        handled += 1;
+                    }
+                    Some("friend_request") => {
+                        let _ = tx_seen.send(msg);
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "relationship_ack", "action": "friend_request"}).to_string(),
+                        ))
+                        .unwrap();
+                        handled += 1;
+                    }
+                    Some("friend_accept") => {
+                        let _ = tx_seen.send(msg);
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "friends_update", "relationship": {
+                                "friends": ["peer-a", "peer-b"],
+                                "incomingInvites": [],
+                                "outgoingInvites": [],
+                                "blocked": []
+                            }}).to_string(),
+                        ))
+                        .unwrap();
+                        handled += 1;
+                    }
+                    Some("friend_remove") => {
+                        let _ = tx_seen.send(msg);
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "relationship_ack", "action": "friend_remove"}).to_string(),
+                        ))
+                        .unwrap();
+                        handled += 1;
+                    }
+                    Some("block_device") => {
+                        let _ = tx_seen.send(msg);
+                        ws.send(Message::Text(
+                            serde_json::json!({"type": "error", "code": "TEST_ERR", "message": "mock server error"}).to_string(),
+                        ))
+                        .unwrap();
+                        handled += 1;
+                    }
+                    Some("unblock_device") => {
+                        let _ = tx_seen.send(msg);
+                        handled += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = rx_done.recv_timeout(Duration::from_secs(3));
+            let _ = ws.close(None);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "bongo-buddy-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = CntPaths {
+            data_dir: dir.clone(),
+            stats_db: dir.join("stats.sqlite3"),
+            stats_backup_dir: dir.join("backup"),
+            legacy_store_dir: dir.join("legacy"),
+            legacy_stats_json: dir.join("legacy").join("stats.json"),
+        };
+        let sink = crate::events::noop_sink();
+        let stats = StatsState::initialize(&paths, sink.clone()).unwrap();
+        let buddy = BuddyState::initialize(&paths, stats, sink.clone()).unwrap();
+
+        buddy
+            .start_with_config(
+                sink.clone(),
+                BuddyConfig {
+                    server_url: format!("http://127.0.0.1:{port}"),
+                    room_id: "r1".into(),
+                    room_secret: "sec".into(),
+                    nickname: "Tester".into(),
+                },
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if buddy.get_status().unwrap().connected
+                && !buddy.relationship().friends.is_empty()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(buddy.get_status().unwrap().connected);
+        assert_eq!(buddy.relationship().friends, vec!["peer-a"]);
+        assert_eq!(buddy.relationship().incoming_invites, vec!["peer-b"]);
+
+        let c1 = buddy.send_reaction("peer-a".into(), "🎉".into()).unwrap();
+        let c2 = buddy.send_reaction("peer-a".into(), "🎉".into()).unwrap();
+        assert_eq!(c1, 1);
+        assert_eq!(c2, 2);
+        buddy.request_friend("peer-c".into()).unwrap();
+        buddy.accept_friend("peer-b".into()).unwrap();
+        buddy.remove_friend("peer-a".into()).unwrap();
+        buddy.block_device(&sink, "peer-c".into()).unwrap();
+        buddy.unblock_device("peer-c".into()).unwrap();
+
+        let mut received_types = Vec::new();
+        let mut saw_combo = false;
+        for _ in 0..6 {
+            let msg = rx_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            if msg["type"].as_str() == Some("reaction") {
+                assert_eq!(msg["combo"].as_u64(), Some(2));
+                assert!(msg["rhythm_ms"].as_array().is_some_and(|a| !a.is_empty()));
+                saw_combo = true;
+            }
+            received_types.push(msg["type"].as_str().unwrap().to_owned());
+        }
+        assert!(saw_combo);
+        assert!(received_types.contains(&"reaction".to_owned()));
+        assert!(received_types.contains(&"friend_request".to_owned()));
+        assert!(received_types.contains(&"friend_accept".to_owned()));
+        assert!(received_types.contains(&"friend_remove".to_owned()));
+        assert!(received_types.contains(&"block_device".to_owned()));
+        assert!(received_types.contains(&"unblock_device".to_owned()));
+
+        let err_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < err_deadline {
+            if buddy.last_error().is_some()
+                && buddy.relationship().friends.contains(&"peer-b".to_string())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(buddy.last_error().as_deref(), Some("mock server error"));
+        assert_eq!(buddy.relationship().friends, vec!["peer-a", "peer-b"]);
+
+        let _ = tx_done.send(());
+        buddy.shutdown();
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

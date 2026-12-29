@@ -22,6 +22,7 @@ pub(crate) struct CntStatsPageState {
     pub(crate) calendar_month: u32,
     pub(crate) selected_date: Option<String>,
     pub(crate) confirm_reset: bool,
+    pub(crate) confirm_restore: bool,
     pub(crate) notice: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) initialized_date: bool,
@@ -36,6 +37,7 @@ impl Default for CntStatsPageState {
             calendar_month: 1,
             selected_date: None,
             confirm_reset: false,
+            confirm_restore: false,
             notice: None,
             last_error: None,
             initialized_date: false,
@@ -245,9 +247,14 @@ pub(super) fn content(
     let toggle_pos = display.position.clone();
     let toggle_visible = display.visible;
     let export_svc = service.clone();
+    let restore_svc = service.clone();
     let open_dir_path = service.paths.data_dir.clone();
     let reset_svc = service.clone();
     let confirm_reset = view.cnt_stats.confirm_reset;
+    let confirm_restore = view.cnt_stats.confirm_restore;
+    let latest_backup = service
+        .stats
+        .latest_importable_backup(&service.paths.data_dir);
 
     let action_buttons = if confirm_reset {
         div()
@@ -284,7 +291,69 @@ pub(super) fn content(
                         cx.notify();
                     })),
             )
+    } else if confirm_restore {
+        let backup_label = latest_backup
+            .as_ref()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("stats.json")
+            .to_owned();
+        let confirm_path = latest_backup.clone();
+        let confirm_filename = backup_label.clone();
+        div()
+            .flex()
+            .gap_1()
+            .child(
+                Button::new("cnt-restore-confirm")
+                    .label(if is_zh {
+                        format!("确认恢复 {backup_label}？")
+                    } else {
+                        format!("Restore {backup_label}?")
+                    })
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cnt_stats.confirm_restore = false;
+                        let Some(path) = confirm_path.as_ref() else {
+                            view.cnt_stats.last_error = Some(if is_zh {
+                                "未找到可恢复的备份文件".to_owned()
+                            } else {
+                                "No backup file found".to_owned()
+                            });
+                            cx.notify();
+                            return;
+                        };
+                        match std::fs::read_to_string(path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|raw| restore_svc.stats.import_json(&raw))
+                        {
+                            Ok(_) => {
+                                view.cnt_stats.last_error = None;
+                                view.cnt_stats.notice = Some(if is_zh {
+                                    format!("已恢复备份：{confirm_filename}")
+                                } else {
+                                    format!("Restored backup: {confirm_filename}")
+                                });
+                                view.cnt_stats.refresh_from(&restore_svc);
+                            }
+                            Err(error) => {
+                                view.cnt_stats.notice = None;
+                                view.cnt_stats.last_error = Some(error);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cnt-restore-cancel")
+                    .label(if is_zh { "取消" } else { "Cancel" })
+                    .small()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cnt_stats.confirm_restore = false;
+                        cx.notify();
+                    })),
+            )
     } else {
+        let has_backup = latest_backup.is_some();
         div()
             .flex()
             .flex_wrap()
@@ -327,6 +396,17 @@ pub(super) fn content(
                     })),
             )
             .child(
+                Button::new("cnt-restore-backup")
+                    .label(if is_zh { "从备份恢复" } else { "Restore Backup" })
+                    .small()
+                    .disabled(!has_backup)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cnt_stats.confirm_restore = true;
+                        view.cnt_stats.confirm_reset = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("cnt-open-data-dir")
                     .label(if is_zh { "打开数据目录" } else { "Data Folder" })
                     .small()
@@ -344,6 +424,7 @@ pub(super) fn content(
                     .danger()
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.cnt_stats.confirm_reset = true;
+                        view.cnt_stats.confirm_restore = false;
                         cx.notify();
                     })),
             )

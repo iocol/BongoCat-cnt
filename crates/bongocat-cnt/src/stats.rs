@@ -715,11 +715,50 @@ impl StatsCore {
         self.revision = self.revision.wrapping_add(1);
         self.flush()
     }
+
+    fn import_json(&mut self, raw: &str, backup_dir: &Path) -> Result<(), String> {
+        let legacy: LegacyStats =
+            serde_json::from_str(raw).map_err(|error| format!("parse stats backup: {error}"))?;
+        let now = Instant::now();
+        let today = local_day();
+        let mut imported = build_legacy_snapshot(&legacy, &today)?;
+
+        fs::create_dir_all(backup_dir).map_err(fs_error)?;
+        let pre_backup = backup_dir.join(format!("pre-import-{}.json", timestamp()));
+        let current_encoded = serde_json::to_vec_pretty(&self.snapshot)
+            .map_err(|error| format!("encode pre-import backup: {error}"))?;
+        fs::write(&pre_backup, current_encoded).map_err(fs_error)?;
+
+        let existing_today = self.snapshot.today_date.clone();
+        self.snapshot = imported;
+        if self.snapshot.today_date != today {
+            // Preserve the imported day record and roll forward to the local calendar day.
+            self.dirty_dates
+                .extend(self.snapshot.daily_records.keys().cloned());
+            self.ensure_day(&today, now);
+        } else if !existing_today.is_empty() {
+            self.snapshot.refresh_last_record();
+        }
+        self.dirty_dates
+            .extend(self.snapshot.daily_records.keys().cloned());
+        self.reset_all = true;
+        self.state_dirty = true;
+        self.last_activity = None;
+        self.last_stick_activity = None;
+        self.stick_values.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.flush()?;
+        self.last_flush = now;
+        imported = self.snapshot.clone();
+        let _ = imported;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 pub struct StatsState {
     core: Arc<Mutex<StatsCore>>,
+    backup_dir: PathBuf,
 }
 
 impl StatsState {
@@ -732,6 +771,7 @@ impl StatsState {
         };
         let state = Self {
             core: Arc::new(Mutex::new(core)),
+            backup_dir: paths.stats_backup_dir.clone(),
         };
         spawn_stats_worker(sink, state.clone());
         Ok(state)
@@ -794,6 +834,35 @@ impl StatsState {
         let snapshot = self.snapshot()?;
         serde_json::to_string_pretty(&snapshot)
             .map_err(|error| format!("encode stats snapshot: {error}"))
+    }
+
+    pub fn import_json(&self, raw: &str) -> Result<StatsSnapshot, String> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| "stats state lock poisoned".to_string())?;
+        core.import_json(raw, &self.backup_dir)?;
+        Ok(core.snapshot.clone())
+    }
+
+    pub fn latest_importable_backup(&self, data_dir: &Path) -> Option<PathBuf> {
+        let mut exports: Vec<PathBuf> = fs::read_dir(data_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("stats-export-") && name.ends_with(".json"))
+            })
+            .collect();
+        exports.sort();
+        if let Some(latest) = exports.pop() {
+            return Some(latest);
+        }
+        let legacy_backup = self.backup_dir.join("stats.json");
+        legacy_backup.is_file().then_some(legacy_backup)
     }
 
     pub fn record_key_press(&self) {
@@ -1515,6 +1584,67 @@ mod tests {
         assert_eq!(day_label(&utc_plus_nine), "2026-03-09");
         assert_eq!(day_label(&pacific_standard), "2026-03-08");
         assert_eq!(day_label(&pacific_daylight), "2026-03-09");
+    }
+
+    #[test]
+    fn import_json_backs_up_current_data_restores_and_rejects_malformed() {
+        let dir = temp_dir("import-json");
+        let db = dir.join("stats.sqlite3");
+        let legacy = dir.join("stats.json");
+        let backup = dir.join("backup");
+        let today = local_day();
+        let now = Instant::now();
+
+        let mut core = StatsCore::open(&db, &legacy, &backup).unwrap();
+        core.record(StatsInput::KeyPress, &today, now);
+        core.flush().unwrap();
+
+        assert!(core.import_json("{not valid json", &backup).is_err());
+        assert_eq!(core.snapshot.today_key_presses, 1);
+
+        let restore_payload = serde_json::json!({
+            "display": {"visible": false, "position": "top-left"},
+            "todayDate": "2026-12-01",
+            "todayKeyPresses": 42,
+            "todayMouseClicks": 17,
+            "todayActiveSeconds": 99,
+            "todayGamepadPresses": 5,
+            "todayGamepadStickSeconds": 12,
+            "lastKeyPresses": 0,
+            "lastMouseClicks": 0,
+            "lastGamepadPresses": 0,
+            "dailyRecords": {
+                "2026-12-01": {
+                    "keyPresses": 42,
+                    "mouseClicks": 17,
+                    "activeSeconds": 99,
+                    "gamepadPresses": 5,
+                    "gamepadStickSeconds": 12
+                }
+            }
+        })
+        .to_string();
+
+        core.import_json(&restore_payload, &backup).unwrap();
+        assert_eq!(core.snapshot.daily_records["2026-12-01"].key_presses, 42);
+        assert_eq!(core.snapshot.display.position, "top-left");
+        assert!(!core.snapshot.display.visible);
+
+        let has_pre_backup = fs::read_dir(&backup)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("pre-import-") && n.ends_with(".json"))
+            });
+        assert!(has_pre_backup);
+        drop(core);
+
+        let reopened = StatsCore::open(&db, &legacy, &backup).unwrap();
+        assert_eq!(reopened.snapshot.daily_records["2026-12-01"].key_presses, 42);
+        assert_eq!(reopened.snapshot.daily_records["2026-12-01"].mouse_clicks, 17);
+        assert!(!reopened.snapshot.display.visible);
     }
 
 }
