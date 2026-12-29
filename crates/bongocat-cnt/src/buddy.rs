@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use crate::events::{CntEvent, CntCntEventSink};
+use crate::events::{CntEvent, CntEventSink};
 use tungstenite::{
     Message, WebSocket, client as ws_client, stream::MaybeTlsStream,
 };
@@ -21,11 +21,6 @@ use url::Url;
 
 use crate::paths::CntPaths;
 use crate::stats::StatsState;
-
-const BUDDY_STATUS_CHANGED: &str = "buddy:status-changed";
-const BUDDY_PEERS_UPDATED: &str = "buddy:peers-updated";
-const BUDDY_ERROR: &str = "buddy:error";
-const BUDDY_REACTION: &str = "buddy:reaction";
 
 const ONLINE_TIMEOUT_SECS: u64 = 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -37,23 +32,12 @@ const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const MAX_PENDING_REACTIONS: usize = 32;
 const PROTOCOL_VERSION: u8 = 2;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuddyConfig {
     pub server_url: String,
     pub room_id: String,
     pub room_secret: String,
     pub nickname: String,
-}
-
-impl Default for BuddyConfig {
-    fn default() -> Self {
-        Self {
-            server_url: String::new(),
-            room_id: String::new(),
-            room_secret: String::new(),
-            nickname: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,16 +204,15 @@ impl BuddyState {
             generation: AtomicU64::new(0),
         };
 
-        if enabled {
-            if let Some(config) = config {
-                if validate_config(&config).is_ok() {
-                    let (generation, cancel) = state.prepare_worker();
-                    if let Ok(mut inner) = state.inner.lock() {
-                        inner.generation = generation;
-                    }
-                    state.spawn_worker(sink, config, generation, cancel);
-                }
+        if enabled
+            && let Some(config) = config
+            && validate_config(&config).is_ok()
+        {
+            let (generation, cancel) = state.prepare_worker();
+            if let Ok(mut inner) = state.inner.lock() {
+                inner.generation = generation;
             }
+            state.spawn_worker(sink, config, generation, cancel);
         }
 
         Ok(state)
@@ -307,8 +290,8 @@ fn load_persisted_config(
                 stored.config.nickname = stored.config.nickname.trim().to_string();
                 return Some(stored);
             }
-            Ok(_) => eprintln!("[buddy] unsupported native config version"),
-            Err(error) => eprintln!("[buddy] ignored invalid native config: {error}"),
+            Ok(_) => {}
+            Err(_error) => {}
         }
     }
 
@@ -338,7 +321,7 @@ fn load_persisted_config(
         config,
     };
     let encoded = serde_json::to_vec_pretty(&stored).ok()?;
-    if let Err(error) = write_atomic_private(native_path, &encoded) {
+    if let Err(_error) = write_atomic_private(native_path, &encoded) {
     }
     Some(stored)
 }
@@ -594,10 +577,10 @@ fn relay_worker(
                     &cancel,
                 );
                 publish_disconnected(&sink, &inner, generation);
-                if let Err(error) = result {
-                    if !cancel.load(Ordering::SeqCst) {
-                        sink(CntEvent::BuddyError(error));
-                    }
+                if let Err(error) = result
+                    && !cancel.load(Ordering::SeqCst)
+                {
+                    sink(CntEvent::BuddyError(error));
                 }
             }
             Err(error) => {
@@ -664,7 +647,7 @@ fn connect_authenticated(
         "signature": signature,
     });
     socket
-        .send(Message::Text(authenticate.to_string().into()))
+        .send(Message::Text(authenticate.to_string()))
         .map_err(|error| format!("发送好友身份认证失败: {error}"))?;
 
     let welcome_message = read_json_message(&mut socket, "连接确认")?;
@@ -791,8 +774,7 @@ fn run_connected_socket(
             socket
                 .send(Message::Text(
                     serde_json::json!({ "type": "heartbeat", "version": PROTOCOL_VERSION })
-                        .to_string()
-                        .into(),
+                        .to_string(),
                 ))
                 .map_err(|error| format!("发送好友心跳失败: {error}"))?;
             last_heartbeat = Instant::now();
@@ -812,8 +794,7 @@ fn run_connected_socket(
                             "version": PROTOCOL_VERSION,
                             "today": current,
                         })
-                        .to_string()
-                        .into(),
+                        .to_string(),
                     ))
                     .map_err(|error| format!("发送好友统计失败: {error}"))?;
                 last_stats = Some(current);
@@ -823,7 +804,7 @@ fn run_connected_socket(
 
         match socket.read() {
             Ok(Message::Text(text)) => {
-                handle_server_message(app_handle, inner, generation, text.as_str());
+                handle_server_message(sink, inner, generation, text.as_str());
             }
             Ok(Message::Close(_)) => return Ok(()),
             Ok(Message::Ping(payload)) => {

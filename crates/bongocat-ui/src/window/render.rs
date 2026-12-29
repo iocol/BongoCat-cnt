@@ -1682,6 +1682,52 @@ impl Render for SettingsView {
             ))
             .group(plugins_group);
 
+        let stats_keywords =
+            SettingsNavigationPage::Stats.search_keywords(language, std::iter::empty());
+        let stats_group = SettingGroup::new().variant(GroupBoxVariant::Normal).item(
+            SettingItem::render({
+                let view = view_entity.clone();
+                move |_: &RenderOptions, _window: &mut Window, app: &mut App| {
+                    let page_language = view.read(app).display_language();
+                    view.update(app, move |view, cx| {
+                        cnt_stats::content(view, page_language, cx)
+                    })
+                    .into_any_element()
+                }
+            })
+            .keywords(stats_keywords),
+        );
+        let stats_page = SettingPage::new(SettingsNavigationPage::Stats.title(language))
+            .icon(SettingsNavigationPage::Stats.icon())
+            .title_suffix(page_reporter(
+                SettingsNavigationPage::Stats,
+                navigation_memory.clone(),
+            ))
+            .group(stats_group);
+
+        let buddy_keywords =
+            SettingsNavigationPage::Buddy.search_keywords(language, std::iter::empty());
+        let buddy_group = SettingGroup::new().variant(GroupBoxVariant::Normal).item(
+            SettingItem::render({
+                let view = view_entity.clone();
+                move |_: &RenderOptions, window: &mut Window, app: &mut App| {
+                    let page_language = view.read(app).display_language();
+                    view.update(app, move |view, cx| {
+                        cnt_buddy::content(view, window, page_language, cx)
+                    })
+                    .into_any_element()
+                }
+            })
+            .keywords(buddy_keywords),
+        );
+        let buddy_page = SettingPage::new(SettingsNavigationPage::Buddy.title(language))
+            .icon(SettingsNavigationPage::Buddy.icon())
+            .title_suffix(page_reporter(
+                SettingsNavigationPage::Buddy,
+                navigation_memory.clone(),
+            ))
+            .group(buddy_group);
+
         let about_page = SettingPage::new(SettingsNavigationPage::About.title(language))
             .icon(SettingsNavigationPage::About.icon())
             .title_suffix(page_reporter(
@@ -1711,6 +1757,8 @@ impl Render for SettingsView {
                 input_interaction_page,
                 shortcuts_page,
                 plugins_page,
+                stats_page,
+                buddy_page,
                 app_system_page,
                 about_page,
             ]);

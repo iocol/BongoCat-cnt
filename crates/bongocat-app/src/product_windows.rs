@@ -108,7 +108,7 @@ pub(crate) fn ensure_settings_window(cx: &mut App) -> Result<SettingsWindowHandl
         cx.global_mut::<ProductCoordinator>().settings_window = None;
     }
 
-    let (settings_client, window_state, seed, navigation_memory, plugin_service) = cx
+    let (settings_client, window_state, seed, navigation_memory, plugin_service, cnt_service) = cx
         .try_global::<ProductCoordinator>()
         .and_then(|coordinator| {
             coordinator.settings_service.as_ref().map(|service| {
@@ -124,6 +124,7 @@ pub(crate) fn ensure_settings_window(cx: &mut App) -> Result<SettingsWindowHandl
                         .plugin_service
                         .as_ref()
                         .map(bongocat_plugin_service::PluginService::client),
+                    coordinator.cnt_service.clone(),
                 )
             })
         })
@@ -135,6 +136,7 @@ pub(crate) fn ensure_settings_window(cx: &mut App) -> Result<SettingsWindowHandl
             seed,
             navigation_memory,
             plugin_service,
+            cnt_service,
             finish_product_quit,
             open_update_window_and_check,
             cx,

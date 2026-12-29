@@ -520,6 +520,7 @@ impl ShortcutAction {
 pub struct FrameScheduling {
     pub maximum_fps: u16,
     pub overlay_visible: bool,
+    pub idle: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -527,6 +528,7 @@ pub struct RuntimeSnapshot {
     pub revision: u64,
     pub state: RuntimeState,
     pub overlay_visible: bool,
+    pub idle: bool,
     pub overlay_settings: OverlaySettings,
     pub maximum_fps: u16,
     pub random_behavior_settings: RandomBehaviorSettings,
@@ -578,6 +580,7 @@ impl RuntimeSnapshot {
             revision: 0,
             state: RuntimeState::Starting,
             overlay_visible,
+            idle: false,
             overlay_settings: OverlaySettings::default(),
             maximum_fps: DEFAULT_MAXIMUM_FPS,
             random_behavior_settings: RandomBehaviorSettings::default(),

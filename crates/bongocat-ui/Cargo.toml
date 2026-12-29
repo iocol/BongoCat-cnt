@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 async-channel.workspace = true
 bongocat-config.workspace = true
+bongocat-cnt.workspace = true
 bongocat-i18n.workspace = true
 bongocat-ui-protocol.workspace = true
 bongocat-platform.workspace = true

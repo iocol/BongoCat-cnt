@@ -78,6 +78,8 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
     let mut deferred_commands = VecDeque::new();
     let mut next_motion_event_sequence = 0u64;
     let mut command_sequences = CommandSequenceTracker::default();
+    let mut last_activity_at = Instant::now();
+    let mut published_idle = false;
     let mut frame_pacer = FramePacer::new(
         Instant::now(),
         runtime_frame_interval(maximum_fps, overlay_visible),
@@ -118,7 +120,18 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                 &shutdown,
             );
         }
-        let frame_interval = runtime_frame_interval(maximum_fps, overlay_visible);
+        let elapsed_since_activity = last_activity_at.elapsed();
+        let next_idle = elapsed_since_activity >= IDLE_TIMEOUT;
+        if next_idle != published_idle {
+            published_idle = next_idle;
+            publish(&snapshot, |current| current.idle = next_idle);
+        }
+        let frame_interval = crate::pacing::frame_interval_for_idle_state(
+            maximum_fps,
+            overlay_visible,
+            elapsed_since_activity,
+        )
+        .unwrap_or_else(|| runtime_frame_interval(maximum_fps, overlay_visible));
         let received = if let Some(sequence) = shutdown.sequence() {
             if pending_model.is_some() {
                 // A model commit may be waiting for an overlay acknowledgement. Do not
@@ -157,7 +170,7 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
         let work_started = Instant::now();
         match received {
             Ok(envelope) => {
-                consume_cursor(
+                if consume_cursor(
                     &cursor_producer,
                     &snapshot,
                     &input_state,
@@ -168,8 +181,14 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                     &mut normalized_cursor,
                     model_settings,
                     clock.now(),
-                );
-                consume_gamepad_axes(
+                ) {
+                    last_activity_at = Instant::now();
+                    if published_idle {
+                        published_idle = false;
+                        publish(&snapshot, |current| current.idle = false);
+                    }
+                }
+                if consume_gamepad_axes(
                     &gamepad_axis_producer,
                     &snapshot,
                     &mut gamepad_axis_values,
@@ -178,7 +197,13 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                     normalized_cursor,
                     gamepad_axis_settings,
                     model_settings,
-                );
+                ) {
+                    last_activity_at = Instant::now();
+                    if published_idle {
+                        published_idle = false;
+                        publish(&snapshot, |current| current.idle = false);
+                    }
+                }
                 if pending_model.is_some()
                     && !matches!(envelope.command, WorkerCommand::Shutdown)
                     && !matches!(
@@ -408,7 +433,18 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                                 || after.mouse_activity != before.mouse_activity
                                 || after.mouse_release != before.mouse_release)
                         {
+                            last_activity_at = Instant::now();
+                            if published_idle {
+                                published_idle = false;
+                                publish(&snapshot, |current| current.idle = false);
+                            }
                             snapshot.activity.publish(activity);
+                        } else if after.captured_down != before.captured_down {
+                            last_activity_at = Instant::now();
+                            if published_idle {
+                                published_idle = false;
+                                publish(&snapshot, |current| current.idle = false);
+                            }
                         }
                         if input_reset {
                             gamepad_axis_values.clear();
@@ -760,7 +796,7 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                consume_cursor(
+                if consume_cursor(
                     &cursor_producer,
                     &snapshot,
                     &input_state,
@@ -771,8 +807,14 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                     &mut normalized_cursor,
                     model_settings,
                     clock.now(),
-                );
-                consume_gamepad_axes(
+                ) {
+                    last_activity_at = Instant::now();
+                    if published_idle {
+                        published_idle = false;
+                        publish(&snapshot, |current| current.idle = false);
+                    }
+                }
+                if consume_gamepad_axes(
                     &gamepad_axis_producer,
                     &snapshot,
                     &mut gamepad_axis_values,
@@ -781,7 +823,13 @@ pub(crate) fn run_worker(receiver: Receiver<CommandEnvelope>, bootstrap: Runtime
                     normalized_cursor,
                     gamepad_axis_settings,
                     model_settings,
-                );
+                ) {
+                    last_activity_at = Instant::now();
+                    if published_idle {
+                        published_idle = false;
+                        publish(&snapshot, |current| current.idle = false);
+                    }
+                }
                 process_model_commit_feedback(
                     renderer.as_mut(),
                     &mut pending_model,

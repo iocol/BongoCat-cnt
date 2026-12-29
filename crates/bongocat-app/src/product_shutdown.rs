@@ -178,6 +178,7 @@ pub(crate) struct ProductShutdown {
     pub(crate) settings_service: bongocat_app::ApplicationSettingsService,
     pub(crate) update_service: Option<bongocat_app::ApplicationUpdateService>,
     pub(crate) plugin_service: Option<bongocat_plugin_service::PluginService>,
+    pub(crate) cnt_service: Option<Arc<bongocat_cnt::CntService>>,
 }
 
 impl ProductShutdown {
@@ -204,6 +205,9 @@ impl ProductShutdown {
             && let Err(error) = plugin_service.shutdown()
         {
             record_failure(&failures, error.to_string());
+        }
+        if let Some(cnt_service) = self.cnt_service {
+            cnt_service.shutdown();
         }
         let settings_client = self.settings_service.client();
         if let Ok(bounds) = self.overlay.window_bounds() {
@@ -283,12 +287,14 @@ pub(crate) fn begin_product_shutdown(cx: &mut App) -> ProductShutdown {
         .expect("settings service owner is present");
     let update_service = coordinator.update_service.take();
     let plugin_service = coordinator.plugin_service.take();
+    let cnt_service = coordinator.cnt_service.take();
     ProductShutdown {
         coordinator,
         overlay,
         settings_service,
         update_service,
         plugin_service,
+        cnt_service,
     }
 }
 

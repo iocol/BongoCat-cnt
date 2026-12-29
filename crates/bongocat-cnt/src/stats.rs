@@ -715,7 +715,6 @@ impl StatsState {
         let core = match StatsCore::open(&paths.stats_db, &paths.legacy_stats_json, &paths.stats_backup_dir) {
             Ok(core) => core,
             Err(error) => {
-                eprintln!("[stats] migration stopped; entering safe recovery mode: {error}");
                 StatsCore::open_quarantine(&paths.stats_db, &paths.stats_backup_dir, &error)?
             }
         };
@@ -824,9 +823,9 @@ fn spawn_stats_worker(sink: CntEventSink, state: StatsState) {
                 let should_tick = now.duration_since(last_tick) >= Duration::from_secs(1);
                 if should_tick {
                     last_tick = now;
-                    if let Ok(mut core) = state.core.lock() {
-                        if let Err(error) = core.tick(&local_day(), now, false) {
-                        }
+                    if let Ok(mut core) = state.core.lock()
+                        && let Err(_error) = core.tick(&local_day(), now, false)
+                    {
                     }
                 }
 
@@ -844,6 +843,324 @@ fn spawn_stats_worker(sink: CntEventSink, state: StatsState) {
         })
         .ok();
 }
+
+fn open_or_migrate(
+    db_path: &Path,
+    legacy_path: &Path,
+    backup_dir: &Path,
+) -> Result<(StatsStore, StatsSnapshot), String> {
+    if db_path.exists() {
+        let store = StatsStore::open(db_path)?;
+        if !store.integrity_ok()? {
+            return Err("stats database integrity check failed".into());
+        }
+        match store.meta("legacy_migration")?.as_deref() {
+            Some("complete") => {
+                if let Err(_error) = mark_migration_complete(backup_dir) {
+                }
+                let snapshot = store.load_snapshot()?;
+                return Ok((store, snapshot));
+            }
+            Some("failed-safe") => {
+                let snapshot = store.load_snapshot()?;
+                return Ok((store, snapshot));
+            }
+            _ => {}
+        }
+        drop(store);
+
+        let failed = db_path.with_extension(format!("incomplete-{}.sqlite3", timestamp()));
+        fs::rename(db_path, &failed).map_err(fs_error)?;
+    }
+
+    let today = local_day();
+    let legacy = if legacy_path.exists() {
+        Some(load_and_backup_legacy(legacy_path, backup_dir)?)
+    } else {
+        None
+    };
+    let snapshot = if let Some(legacy) = legacy.as_ref() {
+        build_legacy_snapshot(legacy, &today)?
+    } else {
+        StatsSnapshot::empty(today)
+    };
+
+    let candidate = db_path.with_extension(format!(
+        "migration-{}-{}.sqlite3",
+        std::process::id(),
+        timestamp()
+    ));
+    if candidate.exists() {
+        let _ = fs::remove_file(&candidate);
+    }
+
+    {
+        let mut store = StatsStore::open_candidate(&candidate)?;
+        let all_dates: BTreeSet<String> = snapshot.daily_records.keys().cloned().collect();
+        store.save(&snapshot, &all_dates, true, true)?;
+        if !store.integrity_ok()? {
+            return Err("stats migration integrity check failed".into());
+        }
+
+        let imported = store.load_snapshot()?;
+        if !same_stats_data(&snapshot, &imported) {
+            return Err("stats migration verification failed".into());
+        }
+        store.set_meta("legacy_migration", "verified")?;
+        store.set_meta("schema_version", "1")?;
+        store.set_meta("migrated_at", &now_rfc3339())?;
+    }
+
+    if db_path.exists() {
+        let failed = db_path.with_extension(format!("replaced-{}.sqlite3", timestamp()));
+        fs::rename(db_path, &failed).map_err(fs_error)?;
+    }
+    fs::rename(&candidate, db_path).map_err(fs_error)?;
+
+    let store = StatsStore::open(db_path)?;
+    store.set_meta("legacy_migration", "complete")?;
+    if let Err(_error) = mark_migration_complete(backup_dir) {
+        // The verified database is now authoritative. A manifest write failure must
+        // not cause recovery to quarantine that valid database.
+    }
+    let imported = store.load_snapshot()?;
+    Ok((store, imported))
+}
+
+fn load_and_backup_legacy(
+    legacy_path: &Path,
+    backup_dir: &Path,
+) -> Result<LegacyStats, String> {
+    let raw = fs::read(legacy_path).map_err(fs_error)?;
+    let checksum = hex(&Sha256::digest(&raw));
+
+    fs::create_dir_all(backup_dir).map_err(fs_error)?;
+    let backup_path = preserve_backup_copy(backup_dir, &raw, &checksum)?;
+    let legacy_backup = legacy_path.with_extension("json.bak");
+    if legacy_backup.exists() {
+        let target = backup_dir.join("stats.json.bak");
+        if !target.exists() {
+            fs::copy(&legacy_backup, &target).map_err(fs_error)?;
+        }
+    }
+
+    let manifest = MigrationManifest {
+        imported_at: now_rfc3339(),
+        source: legacy_path.to_string_lossy().into_owned(),
+        source_sha256: checksum,
+        source_bytes: raw.len() as u64,
+        backup: backup_path.to_string_lossy().into_owned(),
+        status: "backup-created".into(),
+        validation: "waiting for temporary database verification".into(),
+        error: None,
+    };
+    write_manifest(backup_dir, &manifest)?;
+
+    let stats: LegacyStats = serde_json::from_slice(&raw)
+        .map_err(|error| format!("parse legacy stats after backup: {error}"))?;
+    Ok(stats)
+}
+
+fn preserve_backup_copy(
+    backup_dir: &Path,
+    raw: &[u8],
+    checksum: &str,
+) -> Result<PathBuf, String> {
+    let primary = backup_dir.join("stats.json");
+    if !primary.exists() {
+        fs::write(&primary, raw).map_err(fs_error)?;
+        return Ok(primary);
+    }
+
+    let existing = fs::read(&primary).map_err(fs_error)?;
+    if existing == raw {
+        return Ok(primary);
+    }
+
+    let suffix = checksum.get(..16).unwrap_or(checksum);
+    let alternate = backup_dir.join(format!("stats-{suffix}.json"));
+    if !alternate.exists() {
+        fs::write(&alternate, raw).map_err(fs_error)?;
+    }
+    Ok(alternate)
+}
+
+fn write_manifest(backup_dir: &Path, manifest: &MigrationManifest) -> Result<(), String> {
+    fs::create_dir_all(backup_dir).map_err(fs_error)?;
+    let manifest_path = backup_dir.join("manifest.json");
+    let temporary = backup_dir.join(format!("manifest-{}.tmp", timestamp()));
+    fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(manifest)
+            .map_err(|error| format!("encode migration manifest: {error}"))?,
+    )
+    .map_err(fs_error)?;
+    if manifest_path.exists() {
+        fs::remove_file(&manifest_path).map_err(fs_error)?;
+    }
+    fs::rename(&temporary, &manifest_path).map_err(fs_error)
+}
+
+fn mark_migration_failed(backup_dir: &Path, legacy_path: &Path, error: &str) {
+    let result = (|| -> Result<(), String> {
+        fs::create_dir_all(backup_dir).map_err(fs_error)?;
+        let (raw, checksum, backup_path) = if legacy_path.exists() {
+            let raw = fs::read(legacy_path).map_err(fs_error)?;
+            let checksum = hex(&Sha256::digest(&raw));
+            let backup_path = preserve_backup_copy(backup_dir, &raw, &checksum)?;
+            (Some(raw), Some(checksum), Some(backup_path))
+        } else {
+            (None, None, None)
+        };
+        let manifest = MigrationManifest {
+            imported_at: now_rfc3339(),
+            source: legacy_path.to_string_lossy().into_owned(),
+            source_sha256: checksum.unwrap_or_default(),
+            source_bytes: raw.as_ref().map_or(0, |bytes| bytes.len() as u64),
+            backup: backup_path
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            status: "failed-safe".into(),
+            validation: "migration stopped before the official database was replaced".into(),
+            error: Some(error.to_string()),
+        };
+        write_manifest(backup_dir, &manifest)
+    })();
+    if let Err(_manifest_error) = result {
+    }
+}
+
+fn mark_migration_complete(backup_dir: &Path) -> Result<(), String> {
+    let manifest_path = backup_dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(&manifest_path).map_err(fs_error)?;
+    let mut manifest: MigrationManifest =
+        serde_json::from_slice(&raw).map_err(|error| format!("parse migration manifest: {error}"))?;
+    if manifest.status == "complete" {
+        return Ok(());
+    }
+    manifest.status = "complete".into();
+    manifest.validation =
+        "all daily counts matched the temporary SQLite database after round trip".into();
+    manifest.error = None;
+    write_manifest(backup_dir, &manifest)
+}
+
+fn build_legacy_snapshot(
+    legacy: &LegacyStats,
+    fallback_day: &str,
+) -> Result<StatsSnapshot, String> {
+    let today = if legacy.today_date.is_empty() {
+        fallback_day.to_string()
+    } else {
+        validate_day(&legacy.today_date)?;
+        legacy.today_date.clone()
+    };
+    let mut snapshot = StatsSnapshot::empty(today.clone());
+    snapshot.display = legacy.display.clone().unwrap_or_default();
+    if !valid_position(&snapshot.display.position) {
+        snapshot.display.position = StatsDisplay::default().position;
+    }
+    snapshot.last_key_presses = legacy.last_key_presses;
+    snapshot.last_mouse_clicks = legacy.last_mouse_clicks;
+    snapshot.last_gamepad_presses = legacy.last_gamepad_presses;
+
+    let mut records = BTreeMap::new();
+    for (date, record) in &legacy.daily_records {
+        validate_day(date)?;
+        records.insert(date.clone(), record.clone());
+    }
+    let current = DailyRecord {
+        key_presses: legacy.today_key_presses,
+        mouse_clicks: legacy.today_mouse_clicks,
+        active_seconds: legacy.today_active_seconds,
+        gamepad_presses: legacy.today_gamepad_presses,
+        gamepad_stick_seconds: legacy.today_gamepad_stick_seconds,
+    };
+    records.insert(today.clone(), current.clone());
+    snapshot.set_current_record(current);
+    snapshot.daily_records = records;
+    snapshot.refresh_last_record();
+    Ok(snapshot)
+}
+
+fn same_stats_data(left: &StatsSnapshot, right: &StatsSnapshot) -> bool {
+    left.display == right.display
+        && left.today_date == right.today_date
+        && left.today_active_seconds == right.today_active_seconds
+        && left.today_key_presses == right.today_key_presses
+        && left.today_mouse_clicks == right.today_mouse_clicks
+        && left.today_gamepad_presses == right.today_gamepad_presses
+        && left.today_gamepad_stick_seconds == right.today_gamepad_stick_seconds
+        && left.last_key_presses == right.last_key_presses
+        && left.last_mouse_clicks == right.last_mouse_clicks
+        && left.last_gamepad_presses == right.last_gamepad_presses
+        && left.daily_records == right.daily_records
+}
+
+fn validate_day(value: &str) -> Result<(), String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map(|_| ())
+        .map_err(|_| format!("invalid stats date: {value}"))
+}
+
+fn local_day() -> String {
+    day_label(&Local::now())
+}
+
+fn day_label<T: TimeZone>(value: &DateTime<T>) -> String {
+    value.naive_local().date().format("%Y-%m-%d").to_string()
+}
+
+fn valid_position(position: &str) -> bool {
+    matches!(
+        position,
+        "top-left" | "top-right" | "bottom-left" | "bottom-right"
+    )
+}
+
+fn is_stick_axis(name: &str) -> bool {
+    matches!(
+        name,
+        "LeftStickX" | "LeftStickY" | "RightStickX" | "RightStickY"
+    )
+}
+
+fn timestamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn now_rfc3339() -> String {
+    Local::now().to_rfc3339()
+}
+
+fn to_i64(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| "stats counter exceeds SQLite range".to_string())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn db_error(error: rusqlite::Error) -> String {
+    format!("stats database error: {error}")
+}
+
+fn fs_error(error: std::io::Error) -> String {
+    format!("stats file error: {error}")
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -885,9 +1202,11 @@ mod tests {
 
     #[test]
     fn migrates_legacy_records_and_creates_checksum_manifest() {
-        let legacy = r#"{
-          "display":{"visible":true,"position":"bottom-right"},
-          "todayDate":"2026-12-28",
+        let today = local_day();
+        let legacy = format!(
+            r#"{{
+          "display":{{"visible":true,"position":"bottom-right"}},
+          "todayDate":"{today}",
           "todayActiveSeconds":321,
           "todayKeyPresses":123,
           "todayMouseClicks":45,
@@ -896,16 +1215,17 @@ mod tests {
           "lastKeyPresses":9,
           "lastMouseClicks":8,
           "lastGamepadPresses":2,
-          "dailyRecords":{
-            "2026-12-27":{"keyPresses":11,"mouseClicks":12,"activeSeconds":13,"gamepadPresses":14,"gamepadStickSeconds":15},
-            "2026-12-28":{"keyPresses":1,"mouseClicks":1,"activeSeconds":1,"gamepadPresses":1,"gamepadStickSeconds":1}
-          }
-        }"#;
-        let (core, dir) = open_core_with_paths("migration", Some(legacy));
+          "dailyRecords":{{
+            "2026-12-27":{{"keyPresses":11,"mouseClicks":12,"activeSeconds":13,"gamepadPresses":14,"gamepadStickSeconds":15}},
+            "{today}":{{"keyPresses":1,"mouseClicks":1,"activeSeconds":1,"gamepadPresses":1,"gamepadStickSeconds":1}}
+          }}
+        }}"#
+        );
+        let (core, dir) = open_core_with_paths("migration", Some(&legacy));
         assert_eq!(core.snapshot.today_key_presses, 123);
         assert_eq!(core.snapshot.today_mouse_clicks, 45);
         assert_eq!(core.snapshot.daily_records["2026-12-27"].gamepad_stick_seconds, 15);
-        assert_eq!(core.snapshot.daily_records["2026-12-28"].key_presses, 123);
+        assert_eq!(core.snapshot.daily_records[&today].key_presses, 123);
         assert_eq!(core.snapshot.display.position, "bottom-right");
 
         drop(core);
@@ -1071,13 +1391,14 @@ mod tests {
         let legacy = dir.join("stats.json");
         let backup = dir.join("backup");
         let now = Instant::now();
+        let today = local_day();
         {
             let mut core = StatsCore::open(&db, &legacy, &backup).unwrap();
             for _ in 0..5 {
-                core.record(StatsInput::KeyPress, "2026-12-28", now);
+                core.record(StatsInput::KeyPress, &today, now);
             }
-            core.record(StatsInput::MouseClick, "2026-12-28", now);
-            core.record(StatsInput::GamepadButton, "2026-12-28", now);
+            core.record(StatsInput::MouseClick, &today, now);
+            core.record(StatsInput::GamepadButton, &today, now);
             core.flush().unwrap();
         }
         let reopened = StatsCore::open(&db, &legacy, &backup).unwrap();
@@ -1144,7 +1465,7 @@ mod tests {
         let reopened = StatsCore::open(&db, &legacy, &backup).unwrap();
         assert_eq!(reopened.snapshot.today_key_presses, 0);
         assert_eq!(reopened.snapshot.today_mouse_clicks, 0);
-        assert_eq!(reopened.snapshot.display.visible, false);
+        assert!(!reopened.snapshot.display.visible);
         assert_eq!(reopened.snapshot.display.position, "top-right");
     }
 

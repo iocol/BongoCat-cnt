@@ -16,12 +16,14 @@ pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
 pub use paths::CntPaths;
 pub use stats::{DailyRecord, StatsDisplay, StatsSnapshot, StatsState, StatsSummary};
 
+use std::sync::Arc;
+
 /// Single entry point owned by `bongocat-app` for all custom BongoCat-cnt features.
 #[derive(Clone)]
 pub struct CntService {
     pub paths: CntPaths,
     pub stats: StatsState,
-    pub buddy: BuddyState,
+    pub buddy: Arc<BuddyState>,
     sink: CntEventSink,
 }
 
@@ -33,7 +35,7 @@ impl CntService {
 
     pub fn initialize_at(paths: CntPaths, sink: CntEventSink) -> Result<Self, String> {
         let stats = StatsState::initialize(&paths, sink.clone())?;
-        let buddy = BuddyState::initialize(&paths, stats.clone(), sink.clone())?;
+        let buddy = Arc::new(BuddyState::initialize(&paths, stats.clone(), sink.clone())?);
         Ok(Self {
             paths,
             stats,

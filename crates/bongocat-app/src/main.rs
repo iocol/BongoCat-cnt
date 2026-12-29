@@ -21,6 +21,7 @@
 
 #[cfg(test)]
 mod binary_tests;
+mod cnt_bridge;
 mod dev_plugins;
 mod gamepad_observer;
 #[cfg(target_os = "macos")]
@@ -222,6 +223,8 @@ struct ProductCoordinator {
     /// the settings window is closed, and the model window draws the panels the
     /// service composes.
     plugin_service: Option<bongocat_plugin_service::PluginService>,
+    cnt_service: Option<Arc<bongocat_cnt::CntService>>,
+    _cnt_bridge: Option<Arc<Mutex<cnt_bridge::CntBridge>>>,
     /// The currently open settings window, if any; close destroys it.
     settings_window: Option<SettingsWindowHandle>,
     /// Process-local memory for the last settings sidebar page.
@@ -383,6 +386,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(service) = &plugin_service {
         application.attach_plugin_service(service.client());
     }
+    let upstream_plugin_overlay = plugin_overlay_handles.map(|handles| {
+        cnt_bridge::UpstreamPluginOverlay {
+            hud_consumer: handles.hud_consumer,
+            interaction_sender: handles.interaction_sender,
+            viewport_reporter: handles.viewport_reporter,
+        }
+    });
+    let (cnt_service, cnt_bridge, cnt_overlay_handles) =
+        match cnt_bridge::CntBridge::start(upstream_plugin_overlay) {
+            Ok((bridge, handles)) => {
+                let service = bridge.service();
+                (
+                    Some(service),
+                    Some(Arc::new(Mutex::new(bridge))),
+                    Some(handles),
+                )
+            }
+            Err(_) => (None, None, None),
+        };
+    let cnt_pump_bridge = cnt_bridge.clone();
+    let cnt_pump_runtime = application.runtime_client();
     application.install_process_panic_hook();
     let core_log = CoreLogHandle::install(
         application.logs_directory(),
@@ -551,13 +575,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             OverlayInteractionSinks {
                 context_menu_sender: Some(context_menu_sender),
                 resize_sender: Some(resize_sender),
-                hud_consumer: plugin_overlay_handles
+                hud_consumer: cnt_overlay_handles
                     .as_ref()
                     .map(|handles| handles.hud_consumer.clone()),
-                hud_interaction_sender: plugin_overlay_handles
+                hud_interaction_sender: cnt_overlay_handles
                     .as_ref()
                     .map(|handles| handles.interaction_sender.clone()),
-                hud_viewport_reporter: plugin_overlay_handles
+                hud_viewport_reporter: cnt_overlay_handles
                     .as_ref()
                     .map(|handles| handles.viewport_reporter.clone()),
             },
@@ -677,6 +701,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             overlay,
             settings_service: Some(settings_service),
             plugin_service,
+            cnt_service,
+            _cnt_bridge: cnt_bridge,
             settings_window: None,
             settings_navigation_memory: SettingsNavigationMemory::new(),
             update_service: Some(update_service),
@@ -993,6 +1019,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let system_menu_snapshot_failures = Arc::clone(&run_failures);
         let system_menu_client = settings_client.clone();
         let system_menu_action_client = system_menu_client.clone();
+        if let Some(cnt_pump_bridge) = cnt_pump_bridge {
+            cx.spawn(async move |cx| {
+                loop {
+                    Timer::after(Duration::from_millis(100)).await;
+                    if !cx.update(|cx| cx.has_global::<ProductCoordinator>()) {
+                        break;
+                    }
+                    if let Ok(mut bridge) = cnt_pump_bridge.lock() {
+                        bridge.observe_runtime(&cnt_pump_runtime);
+                        bridge.tick_hud();
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |cx| {
             let mut last_menu_revision = None;
             loop {
@@ -1210,9 +1251,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // frame just to learn the frame rate reallocated the active model's
                 // name and behavior list once more for nothing.
                 let scheduling = frame_runtime_client.frame_scheduling();
-                let frame_interval = bongocat_runtime::frame_interval_for_runtime(
+                let frame_interval = bongocat_runtime::frame_interval_for_idle_state(
                     scheduling.maximum_fps,
                     scheduling.overlay_visible,
+                    if scheduling.idle {
+                        bongocat_runtime::IDLE_TIMEOUT
+                    } else {
+                        Duration::ZERO
+                    },
                 )
                 .expect("runtime stores validated frame scheduling state");
                 // The wait is measured against the next frame deadline instead of

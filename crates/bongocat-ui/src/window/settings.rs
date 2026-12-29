@@ -30,6 +30,37 @@ impl SettingsView {
         self.plugin_host = host;
     }
 
+    pub(super) fn start_cnt_polling(&self, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        let Some(service) = self.cnt_service.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_millis(500)).await;
+                let visible = match this.update(cx, |view, _| !view.window_hidden()) {
+                    Ok(visible) => visible,
+                    Err(_) => break,
+                };
+                if !visible {
+                    continue;
+                }
+                let svc = service.clone();
+                let updated = this.update(cx, |view, cx| {
+                    let s = view.cnt_stats.refresh_from(&svc);
+                    let b = view.cnt_buddy.refresh_from(&svc);
+                    if s || b {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Keep the plugin center's copy of the service's state current.
     ///
     /// The service owns the plugins and ticks them on its own thread; this is only

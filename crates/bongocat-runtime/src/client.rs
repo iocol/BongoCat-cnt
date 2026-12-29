@@ -90,6 +90,7 @@ impl RuntimeClient {
         FrameScheduling {
             maximum_fps: snapshot.maximum_fps,
             overlay_visible: snapshot.overlay_visible,
+            idle: snapshot.idle,
         }
     }
 

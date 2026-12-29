@@ -53,7 +53,24 @@ fn main() {
             format!("VERSION_MINOR={version_minor}"),
             format!("VERSION_PATCH={version_patch}"),
         ];
-        embed_resource::compile(WINDOWS_RESOURCE_FILE, version_parameters)
+        let out_dir = PathBuf::from(
+            std::env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR to the build script"),
+        );
+        let rc_source = std::fs::read_to_string(manifest_dir.join(WINDOWS_RESOURCE_FILE))
+            .expect("Windows resource file must be readable");
+        let ico_path = resources_dir
+            .join("logo-windows.ico")
+            .canonicalize()
+            .expect("Windows product icon path must resolve")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let generated_rc = out_dir.join("bongocat-app-resolved.rc");
+        std::fs::write(
+            &generated_rc,
+            rc_source.replace("../../resources/icons/logo-windows.ico", &ico_path),
+        )
+        .expect("resolved Windows resource file must be writable");
+        embed_resource::compile(&generated_rc, version_parameters)
             .manifest_required()
             .unwrap_or_else(|error| panic!("Windows product resource compilation failed: {error}"));
     }

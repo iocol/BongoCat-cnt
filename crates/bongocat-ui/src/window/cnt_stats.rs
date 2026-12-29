@@ -1,24 +1,42 @@
-//! Standalone BongoCat-cnt statistics & 42-cell calendar page state for `bongocat-ui`.
+//! Native GPUI statistics & 42-cell monthly heatmap calendar page for `bongocat-ui`.
 //!
 //! Kept isolated from upstream `bongocat-ui/src/window/*.rs` so rebasing onto newer
 //! `ayangweb/BongoCat` releases touches only a single entry in `navigation.rs` / `render.rs`.
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CntStatsPageState {
-    pub show_calendar: bool,
-    pub pill_visible: bool,
-    pub pill_position: String,
-    pub calendar_year: i32,
-    pub calendar_month: u32,
-    pub today_keys: u64,
-    pub today_clicks: u64,
-    pub today_active_seconds: u64,
-    pub today_gamepad_presses: u64,
-    pub today_gamepad_stick_seconds: u64,
+use super::*;
+use bongocat_cnt::{
+    CalendarMonthView, StatsDisplay, StatsSummary,
+    hud::{format_number, format_time},
+};
+use gpui_kit::component::Sizable;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CntStatsPageState {
+    pub(crate) summary: Option<StatsSummary>,
+    pub(crate) calendar: Option<CalendarMonthView>,
+    pub(crate) calendar_year: i32,
+    pub(crate) calendar_month: u32,
+    pub(crate) selected_date: Option<String>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) initialized_date: bool,
+}
+
+impl Default for CntStatsPageState {
+    fn default() -> Self {
+        Self {
+            summary: None,
+            calendar: None,
+            calendar_year: 2026,
+            calendar_month: 1,
+            selected_date: None,
+            last_error: None,
+            initialized_date: false,
+        }
+    }
 }
 
 impl CntStatsPageState {
-    pub fn prev_month(&mut self) {
+    pub(crate) fn prev_month(&mut self) {
         if self.calendar_month <= 1 {
             self.calendar_month = 12;
             self.calendar_year -= 1;
@@ -27,7 +45,7 @@ impl CntStatsPageState {
         }
     }
 
-    pub fn next_month(&mut self) {
+    pub(crate) fn next_month(&mut self) {
         if self.calendar_month >= 12 {
             self.calendar_month = 1;
             self.calendar_year += 1;
@@ -35,4 +53,493 @@ impl CntStatsPageState {
             self.calendar_month += 1;
         }
     }
+
+    pub(crate) fn jump_today(&mut self) {
+        if let Some(summary) = &self.summary
+            && let Some((y, m)) = parse_year_month(&summary.today_date)
+        {
+            self.calendar_year = y;
+            self.calendar_month = m;
+            self.selected_date = Some(summary.today_date.clone());
+        }
+    }
+
+    pub(crate) fn refresh_from(&mut self, service: &bongocat_cnt::CntService) -> bool {
+        let mut changed = false;
+        if let Ok(summary) = service.stats.summary() {
+            if !self.initialized_date
+                && let Some((y, m)) = parse_year_month(&summary.today_date)
+            {
+                self.calendar_year = y;
+                self.calendar_month = m;
+                self.selected_date = Some(summary.today_date.clone());
+                self.initialized_date = true;
+                changed = true;
+            }
+            if self.summary.as_ref() != Some(&summary) {
+                self.summary = Some(summary);
+                changed = true;
+            }
+        }
+        if let Ok(calendar) = service.calendar_month(self.calendar_year, self.calendar_month)
+            && self.calendar.as_ref() != Some(&calendar)
+        {
+            self.calendar = Some(calendar);
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn parse_year_month(date: &str) -> Option<(i32, u32)> {
+    let mut parts = date.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    Some((year, month))
+}
+
+fn zh(language: SettingsLanguage) -> bool {
+    matches!(language, SettingsLanguage::ChineseSimplified)
+}
+
+fn intensity_color(intensity: u8, tokens: &Tokens, is_dark: bool) -> Hsla {
+    match intensity {
+        0 => tokens.overlay,
+        1 => gpui_kit::hsla(142.0 / 360.0, 0.45, if is_dark { 0.24 } else { 0.82 }, 1.0),
+        2 => gpui_kit::hsla(142.0 / 360.0, 0.55, if is_dark { 0.34 } else { 0.65 }, 1.0),
+        3 => gpui_kit::hsla(142.0 / 360.0, 0.65, if is_dark { 0.44 } else { 0.48 }, 1.0),
+        _ => gpui_kit::hsla(142.0 / 360.0, 0.72, if is_dark { 0.54 } else { 0.34 }, 1.0),
+    }
+}
+
+pub(super) fn content(
+    view: &mut SettingsView,
+    language: SettingsLanguage,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let tokens = Tokens::from_theme(cx);
+    let is_dark = cx.theme().mode.is_dark();
+    let is_zh = zh(language);
+
+    let Some(service) = view.cnt_service.clone() else {
+        return div().flex().flex_col().gap_3().p_4().child(
+            div()
+                .text_sm()
+                .text_color(tokens.muted)
+                .child(if is_zh {
+                    "统计服务未启用"
+                } else {
+                    "Stats service is unavailable"
+                }),
+        );
+    };
+
+    if view.cnt_stats.summary.is_none() {
+        view.cnt_stats.refresh_from(&service);
+    }
+
+    let summary = view.cnt_stats.summary.clone();
+    let display = summary
+        .as_ref()
+        .map(|s| s.display.clone())
+        .unwrap_or_default();
+
+    let card = |label: SharedString, value: SharedString| {
+        div()
+            .flex_1()
+            .min_w(px(110.0))
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.overlay)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(tokens.muted).child(label))
+            .child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .text_color(tokens.text)
+                    .child(value),
+            )
+    };
+
+    let stats_row = if let Some(s) = &summary {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(card(
+                if is_zh { "今日按键" } else { "Keys Today" }.into(),
+                format_number(s.today_key_presses).into(),
+            ))
+            .child(card(
+                if is_zh { "鼠标点击" } else { "Mouse Clicks" }.into(),
+                format_number(s.today_mouse_clicks).into(),
+            ))
+            .child(card(
+                if is_zh { "活跃时长" } else { "Active Time" }.into(),
+                format_time(s.today_active_seconds).into(),
+            ))
+            .child(card(
+                if is_zh { "手柄按键" } else { "Gamepad" }.into(),
+                format_number(s.today_gamepad_presses).into(),
+            ))
+            .child(card(
+                if is_zh { "摇杆时长" } else { "Stick Time" }.into(),
+                format_time(s.today_gamepad_stick_seconds).into(),
+            ))
+    } else {
+        div()
+    };
+
+    let positions = [
+        ("top-left", if is_zh { "左上" } else { "Top Left" }),
+        ("top-right", if is_zh { "右上" } else { "Top Right" }),
+        ("bottom-left", if is_zh { "左下" } else { "Bottom Left" }),
+        ("bottom-right", if is_zh { "右下" } else { "Bottom Right" }),
+    ];
+
+    let mut pos_buttons = div().flex().gap_1();
+    for (pos_key, pos_label) in positions {
+        let active = display.position == pos_key;
+        let svc = service.clone();
+        let next_visible = display.visible;
+        let pos_owned = pos_key.to_owned();
+        pos_buttons = pos_buttons.child(
+            Button::new(SharedString::from(format!("cnt-pill-pos-{pos_key}")))
+                .label(pos_label)
+                .small()
+                .with_variant(if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let next = StatsDisplay {
+                        visible: next_visible,
+                        position: pos_owned.clone(),
+                    };
+                    if let Err(error) = svc.stats.set_display(next) {
+                        view.cnt_stats.last_error = Some(error);
+                    } else {
+                        view.cnt_stats.last_error = None;
+                        view.cnt_stats.refresh_from(&svc);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+
+    let toggle_svc = service.clone();
+    let toggle_pos = display.position.clone();
+    let toggle_visible = display.visible;
+    let reset_svc = service.clone();
+
+    let controls_card = div()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(tokens.text)
+                        .child(if is_zh {
+                            "桌宠浮窗统计胶囊"
+                        } else {
+                            "Pet Window Stats Pill"
+                        }),
+                )
+                .child(
+                    Switch::new("cnt-pill-visible")
+                        .checked(display.visible)
+                        .on_click(cx.listener(move |view, checked: &bool, _, cx| {
+                            let next = StatsDisplay {
+                                visible: *checked,
+                                position: toggle_pos.clone(),
+                            };
+                            if let Err(error) = toggle_svc.stats.set_display(next) {
+                                view.cnt_stats.last_error = Some(error);
+                            } else {
+                                view.cnt_stats.last_error = None;
+                                view.cnt_stats.refresh_from(&toggle_svc);
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(if is_zh { "胶囊位置" } else { "Pill Position" }),
+                )
+                .child(pos_buttons),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(if toggle_visible {
+                            if is_zh {
+                                "点击桌宠上的胶囊可展开 2 页详情（今日统计 / 在线好友榜）"
+                            } else {
+                                "Click the pet pill to toggle 2-page details (today / online buddies)"
+                            }
+                        } else if is_zh {
+                            "胶囊已隐藏，统计仍会在后台持续记录"
+                        } else {
+                            "Pill hidden; counting continues in background"
+                        }),
+                )
+                .child(
+                    Button::new("cnt-reset-today")
+                        .label(if is_zh { "重置今日" } else { "Reset Today" })
+                        .small()
+                        .danger()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Err(error) = reset_svc.stats.reset() {
+                                view.cnt_stats.last_error = Some(error);
+                            } else {
+                                view.cnt_stats.last_error = None;
+                                view.cnt_stats.refresh_from(&reset_svc);
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+
+    let prev_svc = service.clone();
+    let today_svc = service.clone();
+    let next_svc = service.clone();
+    let year = view.cnt_stats.calendar_year;
+    let month = view.cnt_stats.calendar_month;
+
+    let mut calendar_card = div()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(if is_zh {
+                            format!("{year}年{month}月 热力日历")
+                        } else {
+                            format!("{year}-{month:02} Heatmap Calendar")
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("cnt-cal-prev")
+                                .label("<")
+                                .small()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.cnt_stats.prev_month();
+                                    view.cnt_stats.refresh_from(&prev_svc);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cnt-cal-today")
+                                .label(if is_zh { "今天" } else { "Today" })
+                                .small()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.cnt_stats.jump_today();
+                                    view.cnt_stats.refresh_from(&today_svc);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cnt-cal-next")
+                                .label(">")
+                                .small()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.cnt_stats.next_month();
+                                    view.cnt_stats.refresh_from(&next_svc);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+    if let Some(cal) = &view.cnt_stats.calendar {
+        calendar_card = calendar_card.child(
+            div()
+                .text_xs()
+                .text_color(tokens.muted)
+                .child(if is_zh {
+                    format!(
+                        "本月按键 {} · 点击 {} · 活跃 {} · 记录 {} 天",
+                        format_number(cal.total_keys),
+                        format_number(cal.total_clicks),
+                        format_time(cal.total_active_seconds),
+                        cal.days_with_record
+                    )
+                } else {
+                    format!(
+                        "Month: {} keys · {} clicks · {} active · {} active days",
+                        format_number(cal.total_keys),
+                        format_number(cal.total_clicks),
+                        format_time(cal.total_active_seconds),
+                        cal.days_with_record
+                    )
+                }),
+        );
+
+        let weekdays = if is_zh {
+            ["日", "一", "二", "三", "四", "五", "六"]
+        } else {
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        };
+        let mut header_row = div().flex().gap_1();
+        for name in weekdays {
+            header_row = header_row.child(
+                div()
+                    .flex_1()
+                    .text_center()
+                    .text_xs()
+                    .text_color(tokens.muted)
+                    .child(name),
+            );
+        }
+        calendar_card = calendar_card.child(header_row);
+
+        let selected = view.cnt_stats.selected_date.clone();
+        for week in cal.cells.chunks(7) {
+            let mut row = div().flex().gap_1();
+            for cell in week {
+                let bg = intensity_color(cell.intensity, &tokens, is_dark);
+                let is_selected = selected.as_deref() == Some(cell.date.as_str());
+                let border_color = if is_selected {
+                    tokens.accent
+                } else if cell.is_today {
+                    tokens.text
+                } else {
+                    tokens.border
+                };
+                let cell_date = cell.date.clone();
+                let opacity = if cell.in_month { 1.0 } else { 0.4 };
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("cnt-cell-{}", cell.date)))
+                        .flex_1()
+                        .h(px(34.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(bg)
+                        .opacity(opacity)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if cell.intensity >= 3 {
+                            gpui_kit::hsla(0.0, 0.0, 1.0, 1.0)
+                        } else {
+                            tokens.text
+                        })
+                        .child(cell.day.to_string())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.cnt_stats.selected_date = Some(cell_date.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+            calendar_card = calendar_card.child(row);
+        }
+
+        if let Some(selected_date) = selected.as_deref()
+            && let Some(cell) = cal.cells.iter().find(|c| c.date == selected_date)
+        {
+            calendar_card = calendar_card.child(
+                div()
+                    .mt_1()
+                    .rounded_sm()
+                    .bg(tokens.overlay)
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(tokens.text)
+                    .child(if is_zh {
+                        format!(
+                            "{}：按键 {} · 点击 {} · 活跃 {}",
+                            cell.date,
+                            format_number(cell.key_presses),
+                            format_number(cell.mouse_clicks),
+                            format_time(cell.active_seconds)
+                        )
+                    } else {
+                        format!(
+                            "{}: {} keys · {} clicks · {} active",
+                            cell.date,
+                            format_number(cell.key_presses),
+                            format_number(cell.mouse_clicks),
+                            format_time(cell.active_seconds)
+                        )
+                    }),
+            );
+        }
+    }
+
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(stats_row)
+        .child(controls_card)
+        .child(calendar_card);
+
+    if let Some(error) = &view.cnt_stats.last_error {
+        root = root.child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(tokens.danger)
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(tokens.danger)
+                .child(error.clone()),
+        );
+    }
+
+    root
 }

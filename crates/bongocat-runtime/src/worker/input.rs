@@ -21,14 +21,14 @@ pub(crate) fn consume_cursor(
     normalized_cursor: &mut NormalizedCursorPosition,
     model_settings: ModelSettings,
     now: Duration,
-) {
+) -> bool {
     let sample = cursor_producer.take();
     if let Some(sample) = sample {
         smoother.set_target(sample, now);
     }
     let advanced = smoother.advance(now);
     if sample.is_none() && !advanced {
-        return;
+        return false;
     }
     *normalized_cursor = smoother.normalized();
     publish(snapshot, |current| {
@@ -44,6 +44,7 @@ pub(crate) fn consume_cursor(
             model_settings,
         );
     });
+    sample.is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,9 +57,9 @@ pub(crate) fn consume_gamepad_axes(
     normalized_cursor: NormalizedCursorPosition,
     settings: GamepadAxisSettings,
     model_settings: ModelSettings,
-) {
+) -> bool {
     if !values.consume(producer) {
-        return;
+        return false;
     }
     publish(snapshot, |current| {
         current.model_input = compose_model_input(
@@ -70,6 +71,7 @@ pub(crate) fn consume_gamepad_axes(
             model_settings,
         );
     });
+    true
 }
 
 pub(crate) fn compose_model_input(

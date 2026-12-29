@@ -92,6 +92,7 @@ fn frame_scheduling_agrees_with_the_published_snapshot() {
         FrameScheduling {
             maximum_fps: ready.maximum_fps,
             overlay_visible: ready.overlay_visible,
+            idle: ready.idle,
         }
     );
 

@@ -60,6 +60,8 @@ mod presentation;
 use presentation::*;
 mod about;
 mod behavior_name;
+mod cnt_buddy;
+mod cnt_stats;
 use behavior_name::BehaviorNameDraft;
 #[cfg(test)]
 use behavior_name::{BEHAVIOR_NAME_MAXIMUM_CHARS, sanitize_behavior_name_input};
@@ -237,6 +239,9 @@ pub struct SettingsWindowSeed {
 
 pub struct SettingsView {
     pub(crate) plugin_host: PluginHost,
+    pub(crate) cnt_service: Option<std::sync::Arc<bongocat_cnt::CntService>>,
+    pub(crate) cnt_stats: cnt_stats::CntStatsPageState,
+    pub(crate) cnt_buddy: cnt_buddy::CntBuddyPageState,
     /// The one plugin whose configuration panel is open, if any.
     ///
     /// A value rather than a flag because the view has to know which plugin the

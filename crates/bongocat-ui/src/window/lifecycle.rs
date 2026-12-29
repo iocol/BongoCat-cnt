@@ -7,6 +7,7 @@ pub fn open_settings_window(
     seed: SettingsWindowSeed,
     navigation_memory: SettingsNavigationMemory,
     plugin_service: Option<bongocat_plugin_service::PluginServiceClient>,
+    cnt_service: Option<std::sync::Arc<bongocat_cnt::CntService>>,
     request_quit: impl Fn(&mut App) + 'static,
     request_update: impl Fn(&mut App) + 'static,
     cx: &mut App,
@@ -80,6 +81,11 @@ pub fn open_settings_window(
                         // service through the global notification layer.
                         view.plugin_host.refresh();
                     }
+                    view.cnt_service = cnt_service.clone();
+                    if let Some(service) = &view.cnt_service {
+                        view.cnt_stats.refresh_from(service);
+                        view.cnt_buddy.refresh_from(service);
+                    }
                     view.refresh(cx);
                     view
                 });
@@ -92,6 +98,9 @@ pub fn open_settings_window(
                         view.update_plugin_host(|host| host.refresh(), cx);
                         view.start_plugin_center_polling(cx);
                         cx.notify();
+                    }
+                    if view.cnt_service.is_some() {
+                        view.start_cnt_polling(cx);
                     }
                 });
                 opened_settings_view.borrow_mut().replace(view.clone());

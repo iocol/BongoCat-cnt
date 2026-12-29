@@ -94,6 +94,7 @@ pub(crate) fn run_settings_window_state_smoke() -> Result<(), Box<dyn std::error
                 },
                 SettingsNavigationMemory::new(),
                 Some(plugin_client.clone()),
+                None,
                 |cx| cx.quit(),
                 |_: &mut App| {},
                 cx,

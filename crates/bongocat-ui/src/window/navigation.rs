@@ -19,6 +19,8 @@ pub(super) enum SettingsNavigationPage {
     InputInteraction,
     Shortcuts,
     Plugins,
+    Stats,
+    Buddy,
     AppSystem,
     About,
 }
@@ -77,13 +79,15 @@ impl SettingsNavigationPage {
             Self::ModelWindow => 3,
             Self::InputInteraction => 4,
             Self::Shortcuts => 5,
-            Self::AppSystem => 7,
             Self::Plugins => 6,
-            Self::About => 8,
+            Self::Stats => 7,
+            Self::Buddy => 8,
+            Self::AppSystem => 9,
+            Self::About => 10,
         }
     }
 
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Appearance,
         Self::ModelLibrary,
         Self::ModelBehavior,
@@ -91,6 +95,8 @@ impl SettingsNavigationPage {
         Self::InputInteraction,
         Self::Shortcuts,
         Self::Plugins,
+        Self::Stats,
+        Self::Buddy,
         Self::AppSystem,
         Self::About,
     ];
@@ -106,11 +112,23 @@ impl SettingsNavigationPage {
             Self::AppSystem => "navigation.app_system.title",
             Self::About => "navigation.about.title",
             Self::Plugins => "navigation.plugins.title",
+            Self::Stats => "navigation.stats.title",
+            Self::Buddy => "navigation.buddy.title",
         }
     }
 
     pub(super) fn title(self, language: SettingsLanguage) -> SharedString {
-        bongocat_i18n::text(language.catalog_locale(), self.title_key()).into()
+        match self {
+            Self::Stats => match language {
+                SettingsLanguage::ChineseSimplified => "统计与日历".into(),
+                _ => "Stats & Calendar".into(),
+            },
+            Self::Buddy => match language {
+                SettingsLanguage::ChineseSimplified => "好友联动".into(),
+                _ => "Buddy Relay".into(),
+            },
+            _ => bongocat_i18n::text(language.catalog_locale(), self.title_key()).into(),
+        }
     }
 
     pub(super) const fn icon(self) -> IconName {
@@ -123,6 +141,8 @@ impl SettingsNavigationPage {
             Self::Shortcuts => IconName::Keyboard,
             Self::AppSystem => IconName::Cog,
             Self::Plugins => IconName::Package,
+            Self::Stats => IconName::Clock,
+            Self::Buddy => IconName::AudioLines,
             Self::About => IconName::Info,
         }
     }
@@ -168,6 +188,8 @@ impl SettingsNavigationPage {
             Self::ModelWindow => &["Overlay"],
             Self::InputInteraction => &["Interaction", "Input", "交互", "输入"],
             Self::Plugins => &["Extensions", "Add-ons", "扩展", "插件"],
+            Self::Stats => &["Stats", "Calendar", "Heatmap", "统计", "日历", "热力图"],
+            Self::Buddy => &["Buddy", "Relay", "Friends", "好友", "联动"],
             Self::Shortcuts => &[],
             Self::AppSystem => &[
                 "Application",
@@ -233,6 +255,8 @@ mod tests {
                 SettingsNavigationPage::InputInteraction,
                 SettingsNavigationPage::Shortcuts,
                 SettingsNavigationPage::Plugins,
+                SettingsNavigationPage::Stats,
+                SettingsNavigationPage::Buddy,
                 SettingsNavigationPage::AppSystem,
                 SettingsNavigationPage::About,
             ]
