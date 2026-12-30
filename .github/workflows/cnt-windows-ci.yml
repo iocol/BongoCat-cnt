@@ -69,6 +69,7 @@ jobs:
           "build_profile=$buildProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "INSTALLER_NAME=BongoCat-cnt_${ver}_x64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PORTABLE_ZIP_NAME=BongoCat-cnt_${ver}_windows-x64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "BUILD_PROFILE=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TARGET_SUBDIR=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Resolved APP_VERSION=$ver, SHOULD_BUILD=$shouldBuild, BUILD_PROFILE=$buildProfile"
@@ -123,8 +124,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item "target\$env:TARGET_SUBDIR\bongocat-app.exe" "$out\bongocat-app.exe"
           Copy-Item -Recurse "resources" "$out\resources"
-          Compress-Archive -Path "$out\*" -DestinationPath "BongoCat-cnt-v3-windows-x64.zip" -Force
-          Get-Item "BongoCat-cnt-v3-windows-x64.zip" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+          Compress-Archive -Path "$out\*" -DestinationPath "$env:PORTABLE_ZIP_NAME" -Force
+          Get-Item "$env:PORTABLE_ZIP_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Build NSIS installer (zero-UAC per-user)
         if: steps.meta.outputs.should_build == 'true'
@@ -149,9 +150,9 @@ jobs:
         if: steps.meta.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: BongoCat-cnt-v3-windows-x64
+          name: BongoCat-cnt-windows-x64
           path: |
-            BongoCat-cnt-v3-windows-x64.zip
+            ${{ env.PORTABLE_ZIP_NAME }}
             ${{ env.INSTALLER_NAME }}
           retention-days: 14
           if-no-files-found: error
@@ -166,9 +167,9 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view "$tag" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" "$env:INSTALLER_NAME" "BongoCat-cnt-v3-windows-x64.zip" --clobber
+            gh release upload "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" --clobber
           } else {
-            gh release create "$tag" "$env:INSTALLER_NAME" "BongoCat-cnt-v3-windows-x64.zip" `
+            gh release create "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" `
               --title "BongoCat-cnt $tag" `
               --generate-notes
           }

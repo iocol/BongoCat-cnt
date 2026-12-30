@@ -1,4 +1,4 @@
-; Per-user (zero-UAC) NSIS installer for BongoCat-cnt v3.6.0 (Windows x64)
+; Per-user (zero-UAC) NSIS installer for BongoCat-cnt (Windows x64)
 ; Matches official ayangweb/BongoCat v2.4.1 installer UX while preserving
 ; %APPDATA%\com.ayangweb.BongoCat user data on upgrade and uninstall.
 
@@ -8,10 +8,10 @@ Unicode True
   !define APP_NAME "BongoCat-cnt"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "3.8.1"
+  !define APP_VERSION "2.4.1.1"
 !endif
 !ifndef APP_PUBLISHER
-  !define APP_PUBLISHER "BINGHUAice / BongoCat-cnt"
+  !define APP_PUBLISHER "BongoCat-cnt"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "..\..\..\dist-windows-x64"
@@ -20,7 +20,7 @@ Unicode True
   !define ICON_FILE "..\..\..\resources\icons\logo-windows.ico"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\..\..\BongoCat-cnt_3.6.0_x64.exe"
+  !define OUT_FILE "..\..\..\BongoCat-cnt_${APP_VERSION}_x64.exe"
 !endif
 
 !define REG_UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
