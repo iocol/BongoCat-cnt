@@ -319,10 +319,10 @@ jobs:
           test -s "$PORTABLE_ZIP"
           test -s "$MANIFEST"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" --clobber
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" --clobber
           else
-            gh release create "$TAG" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" \
               --title "BongoCat-cnt $TAG" \
               --generate-notes
           fi
