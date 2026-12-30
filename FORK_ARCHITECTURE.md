@@ -21,10 +21,10 @@ BongoCat-cnt/
 ├── crates/bongocat-update/       # 应用内自动更新（指向 iocol/BongoCat-cnt、4 段版本、代理加速、SHA-256）
 ├── crates/bongocat-app/src/
 │   ├── cnt_bridge.rs             # 桥接 CntService、输入统计、好友反应与底部托盘
-│   └── cnt_hud.rs                # 桌宠浮窗胶囊、叠卡抽换、双标签详情面板与自适应缩放
+│   └── cnt_hud.rs                # 桌宠浮窗胶囊、叠卡抽换、双标签形变切换、可滚好友列表与缩放
 ├── crates/bongocat-platform/src/
 │   ├── gdi_font.rs               # Windows HUD 按需字形光栅化
-│   └── reaction_tray.rs          # 桌宠下方原生 Win32 分层表情托盘
+│   └── reaction_tray.rs          # 桌宠下方原生 Win32 表情托盘（常驻一排 + 展开多行网格）
 ├── crates/bongocat-ui/src/window/
 │   ├── cnt_stats.rs              # 统计与 42 格机械键帽日历页（含跟随/自定义胶囊大小）
 │   └── cnt_buddy.rs              # 好友联机、拉黑管理与表情库管理页
@@ -36,10 +36,10 @@ BongoCat-cnt/
 ## 版本与 GitHub Actions 流水线（`iocol/BongoCat-cnt`）
 - **默认分支**：`main`（`master` 保留为早期 2.x 归档分支）。
 - **版本规范**：跟随上游官方主版本号采用 4 段纯数字命名（如 `v2.4.2.1`）。单一版本源为 `crates/bongocat-packaging/installer/cnt-windows-x64.nsi` 中的 `APP_VERSION`（`build.rs` 编译时注入 `PRODUCT_VERSION` 与 Windows 文件版本，保持 Cargo 工作区 3 段 SemVer `2.4.2` 以兼容官方插件中心）。
-- **CI 触发策略（`.github/workflows/cnt-windows-ci.yml`，全跑 `windows-latest`）**：
-  - `pull_request`（纯文档自动跳过）：运行 `bongocat-cnt`、`bongocat-update`、`bongocat-plugin-hud`、`directory_opener`、`pacing` 单元测试与 `clippy -D warnings` 合规检查。
-  - `workflow_dispatch` 手动触发：自选 `fast-test`（快速测试包）或 `release`（Fat LTO）编译打包并上传 Artifacts。
-  - `push` `v*` 标签：完整测试 + `release` 正式编译 + 打 `.exe` / `.zip` + 生成含 SHA-256 的 `latest.json` 并自动发布 GitHub Release。
+- **CI 触发策略（`.github/workflows/cnt-windows-ci.yml`）**：
+  - `pull_request`（纯文档自动跳过）：运行 `check` Job（`windows-latest`），执行相关单元测试与 `clippy -D warnings`。
+  - `workflow_dispatch` 手动触发：`check` 与 `build` 并行，可选 `fast-test` 或 `release`（Thin LTO + 4 代码单元，Defender 排除 + `lld-link`）编译打包并上传 Artifacts。
+  - `push` `v*` 标签：`check` 与 `build` 并行完成后，由 `publish` Job（`ubuntu-latest`）自动发布 `.exe` / `.zip` 及含 SHA-256 的 `latest.json` 到 GitHub Release。
 
 ## 同步上游官方更新
 ```bash

@@ -1,5 +1,17 @@
 # BongoCat AI Working Agreement
 
+## 0. BongoCat-cnt Fork 规范（优先于下文上游规则）
+
+本仓库为基于 `ayangweb/BongoCat` 的轻量分叉 **`iocol/BongoCat-cnt`**。与下文上游规则冲突时，以本节为准；其余未提及的通用约定继续沿用下文。
+
+1. **仓库与分支**：主分支是 **`main`**（`master` 为早期归档分支，勿改动）。动手前先同步最新 `origin/main`，建议开功能分支提 PR；未经明确要求不要擅自 commit、push、打 tag 或发版。
+2. **模块与隔离**：目录地图见 `FORK_ARCHITECTURE.md`。自研功能尽量收敛在 `crates/bongocat-cnt/`、`cnt_*` 文件和 `reaction_tray.rs`，少改上游核心 crate 与 `Cargo.toml`（方便后续同步上游）；保持纯 Rust + GPUI 原生，不引入 WebView2 或 UAC 提权。
+3. **版本与 CI**：4 段版本号单一来源为 `crates/bongocat-packaging/installer/cnt-windows-x64.nsi` 的 `APP_VERSION`（保持 `Cargo.toml` 为 3 段版本以兼容官方插件中心）。CI 走 `.github/workflows/cnt-windows-ci.yml`：PR 跑单测与 Clippy，推送 `v*` 标签自动并行编译、生成含 SHA-256 的 `latest.json` 并发布 Release，不走上游 `just build` / Minisign。
+4. **兼容与体验底线**：继续兼容 `%APPDATA%\com.ayangweb.BongoCat` 用户数据，新增持久化字段须提供默认值；应用内更新指向 `iocol/BongoCat-cnt` 并校验 SHA-256（保留官方插件目录）；新增动画结束后应恢复 0-FPS 空闲停帧。
+5. **验证与隐私**：提交前跑通相关单测与 `clippy -- -D warnings`；禁止提交真实好友昵称、本机路径、房间密钥、私人服务器配置，以及 `custom-models/`、`dist-windows-x64/` 等本地目录。
+
+---
+
 适用于整个仓库；分析、修改或验证前先完整阅读本文件与更深层目录中的 `AGENTS.md`。
 
 本文件只保留**长期有效的约束**。事实来源分工如下，冲突时指出并请求确认，不自行选择：
