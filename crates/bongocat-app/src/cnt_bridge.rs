@@ -316,7 +316,12 @@ impl CntBridge {
             .find(|p| p.online && p.client_id == selected)?;
         let logical_w = (self.last_viewport.width as f32 / self.last_viewport.scale).max(1.0);
         let logical_h = (self.last_viewport.height as f32 / self.last_viewport.scale).max(1.0);
-        let ui_s = crate::cnt_hud::hud_ui_scale(logical_w, logical_h);
+        let display = state
+            .summary
+            .as_ref()
+            .map(|s| s.display.clone())
+            .unwrap_or_default();
+        let ui_s = crate::cnt_hud::effective_hud_ui_scale(logical_w, logical_h, &display);
         Some(ReactionTraySpec {
             emojis,
             target_nickname: peer.nickname.clone(),

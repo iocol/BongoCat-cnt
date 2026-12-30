@@ -19,11 +19,403 @@
 //! the network, the GitHub proxy sources the manifest is requested through before
 //! the official endpoint, and the anonymous diagnostics contract.
 
+use cargo_packager_updater::reqwest;
+#[cfg(test)]
 use cargo_packager_updater::semver::Version;
 use cargo_packager_updater::url::Url;
+#[cfg(test)]
 use cargo_packager_updater::{
     Config, Updater, UpdaterBuilder, WindowsConfig, WindowsUpdateInstallMode,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Parsed 3- or 4-part release version (e.g. `2.0.0`, `2.4.1`, `2.4.1.1`).
+///
+/// The workspace crate version remains 3-part SemVer (`2.4.1`) for plugin
+/// catalog compatibility, while product releases use 4-part versions so fork
+/// patches never collide with upstream tags.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReleaseVersion {
+    pub(crate) numbers: [u64; 4],
+    pub(crate) prerelease: Option<String>,
+}
+
+impl ReleaseVersion {
+    pub(crate) fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        let without_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = without_v.split('+').next().unwrap_or(without_v);
+        let (core, prerelease) = match without_build.split_once('-') {
+            Some((core, pre)) if !pre.trim().is_empty() => (core, Some(pre.trim().to_owned())),
+            Some(_) => return None,
+            None => (without_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if !(3..=4).contains(&parts.len()) {
+            return None;
+        }
+        let mut numbers = [0_u64; 4];
+        for (idx, part) in parts.iter().enumerate() {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            numbers[idx] = part.parse::<u64>().ok()?;
+        }
+        Some(Self {
+            numbers,
+            prerelease,
+        })
+    }
+}
+
+impl Ord for ReleaseVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match self.numbers.cmp(&other.numbers) {
+            Ordering::Equal => match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for ReleaseVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CntReleaseManifest {
+    version: String,
+    #[serde(default)]
+    notes: Option<String>,
+    platforms: BTreeMap<String, CntPlatformAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CntPlatformAsset {
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CntOfferedUpdate {
+    pub(crate) version: String,
+    pub(crate) notes: Option<String>,
+    pub(crate) download_url: Url,
+    pub(crate) sha256: Option<String>,
+}
+
+fn allowed_download_host(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| ALLOWED_DOWNLOAD_HOSTS.contains(&host))
+}
+
+fn normalize_sha256(raw: Option<&str>) -> Result<Option<String>, UpdateError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let hex = value
+        .strip_prefix("sha256:")
+        .or_else(|| value.strip_prefix("SHA256:"))
+        .unwrap_or(value)
+        .trim();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid));
+    }
+    Ok(Some(hex.to_ascii_lowercase()))
+}
+
+pub(crate) fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> bool {
+    actual_hex.eq_ignore_ascii_case(expected_hex)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sanitize_temp_version(version: &str) -> String {
+    let safe: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe.is_empty() {
+        "latest".to_owned()
+    } else {
+        safe
+    }
+}
+
+pub(crate) fn parse_manifest_bytes(
+    bytes: &[u8],
+    current_version: &str,
+    platform_key: &str,
+    proxy: Option<&str>,
+) -> Result<ManifestFetch<CntOfferedUpdate>, UpdateError> {
+    let current = ReleaseVersion::parse(current_version)
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::NotConfigured))?;
+    let manifest: CntReleaseManifest = serde_json::from_slice(bytes)
+        .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    let candidate = ReleaseVersion::parse(&manifest.version)
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    if candidate <= current {
+        return Ok(ManifestFetch::UpToDate);
+    }
+    let asset = manifest
+        .platforms
+        .get(platform_key)
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::NoMatchingAsset))?;
+    let raw_url = Url::parse(&asset.url)
+        .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    if !allowed_download_host(&raw_url) {
+        return Err(UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid));
+    }
+    let sha256 = normalize_sha256(asset.sha256.as_deref())?;
+    let download_url = UpdateRuntime::proxied_download_url(proxy, &raw_url);
+    Ok(ManifestFetch::Offered(CntOfferedUpdate {
+        version: manifest
+            .version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned(),
+        notes: manifest.notes,
+        download_url,
+        sha256,
+    }))
+}
+
+pub(crate) fn parse_github_release_bytes(
+    bytes: &[u8],
+    current_version: &str,
+) -> Result<ManifestFetch<CntOfferedUpdate>, UpdateError> {
+    let current = ReleaseVersion::parse(current_version)
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::NotConfigured))?;
+    let release: GitHubLatestRelease = serde_json::from_slice(bytes)
+        .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    let candidate = ReleaseVersion::parse(&release.tag_name)
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    if candidate <= current {
+        return Ok(ManifestFetch::UpToDate);
+    }
+    let chosen = release
+        .assets
+        .iter()
+        .find(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            lower.ends_with("_x64.exe") || lower.ends_with("x64-setup.exe")
+        })
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".exe"))
+        })
+        .ok_or_else(|| UpdateError::new(UpdateErrorCode::NoMatchingAsset))?;
+    let raw_url = Url::parse(&chosen.browser_download_url)
+        .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid))?;
+    if !allowed_download_host(&raw_url) {
+        return Err(UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid));
+    }
+    let sha256 = normalize_sha256(chosen.digest.as_deref())?;
+    Ok(ManifestFetch::Offered(CntOfferedUpdate {
+        version: release
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned(),
+        notes: release.body,
+        download_url: raw_url,
+        sha256,
+    }))
+}
+
+fn read_bounded_bytes(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Vec<u8>, UpdateError> {
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UpdateError::new(UpdateErrorCode::DownloadTransportFailed))?;
+    if bytes.len() > limit {
+        return Err(UpdateError::new(UpdateErrorCode::ReleaseManifestInvalid));
+    }
+    Ok(bytes)
+}
+
+fn build_http_client(current_version: &str) -> Result<reqwest::blocking::Client, UpdateError> {
+    reqwest::blocking::Client::builder()
+        .https_only(true)
+        .user_agent(format!("BongoCat-cnt/{current_version}"))
+        .build()
+        .map_err(|_| UpdateError::new(UpdateErrorCode::NotConfigured))
+}
+
+fn download_and_verify_installer(
+    client: &reqwest::blocking::Client,
+    offered: &CntOfferedUpdate,
+    observe: &impl Fn(UpdateEvent),
+) -> Result<std::path::PathBuf, UpdateError> {
+    let response = client
+        .get(offered.download_url.clone())
+        .timeout(UPDATE_REQUEST_TIMEOUT)
+        .send()
+        .and_then(|resp| resp.error_for_status())
+        .map_err(|_| {
+            UpdateError::at(
+                UpdateStage::Download,
+                UpdateErrorCode::DownloadTransportFailed,
+            )
+        })?;
+
+    let total_bytes = response.content_length();
+    if total_bytes.is_some_and(|total| total > MAX_INSTALLER_BYTES) {
+        return Err(UpdateError::at(
+            UpdateStage::Download,
+            UpdateErrorCode::ArchiveInvalid,
+        ));
+    }
+
+    let safe_version = sanitize_temp_version(&offered.version);
+    let temp_path = std::env::temp_dir().join(format!("bongocat-cnt-update-{safe_version}.exe"));
+    let mut file = std::fs::File::create(&temp_path)
+        .map_err(|_| UpdateError::at(UpdateStage::Install, UpdateErrorCode::InstallPathNotWritable))?;
+
+    let mut hasher = Sha256::new();
+    let mut reader = response;
+    let mut buf = vec![0_u8; DOWNLOAD_CHUNK_BYTES];
+    let mut downloaded: u64 = 0;
+
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(UpdateError::at(
+                    UpdateStage::Download,
+                    UpdateErrorCode::DownloadTransportFailed,
+                ));
+            }
+        };
+        downloaded = downloaded.saturating_add(read as u64);
+        if downloaded > MAX_INSTALLER_BYTES {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(UpdateError::at(
+                UpdateStage::Download,
+                UpdateErrorCode::ArchiveInvalid,
+            ));
+        }
+        if file.write_all(&buf[..read]).is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(UpdateError::at(
+                UpdateStage::Install,
+                UpdateErrorCode::InstallPathNotWritable,
+            ));
+        }
+        hasher.update(&buf[..read]);
+        observe(UpdateEvent::Progress(UpdateProgress {
+            downloaded_bytes: downloaded,
+            total_bytes,
+        }));
+    }
+
+    if file.flush().is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(UpdateError::at(
+            UpdateStage::Install,
+            UpdateErrorCode::InstallPathNotWritable,
+        ));
+    }
+    drop(file);
+
+    observe(UpdateEvent::DownloadFinished);
+
+    if let Some(expected) = offered.sha256.as_deref() {
+        let actual = hex_lower(&hasher.finalize());
+        if !verify_sha256_hex(&actual, expected) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(UpdateError::at(
+                UpdateStage::Verify,
+                UpdateErrorCode::ChecksumMismatch,
+            ));
+        }
+    }
+
+    observe(UpdateEvent::Verified);
+    Ok(temp_path)
+}
 
 use crate::{
     UpdateErrorCode,
@@ -256,6 +648,8 @@ impl UpdateRuntime {
     /// Build the updater for one manifest endpoint, refusing before any request when
     /// the build is not allowed to update or cannot authenticate what it would
     /// download.
+    #[cfg(test)]
+    #[expect(dead_code)]
     pub(crate) fn updater(
         &self,
         endpoint: Url,
@@ -296,6 +690,8 @@ impl UpdateRuntime {
     /// On success the payload transfer's own bound is restored onto the update and
     /// the announced download URL is converted to the proxy that served the
     /// manifest, so the rest of this update run stays on that source.
+    #[cfg(test)]
+    #[expect(dead_code)]
     pub(crate) fn check_source(
         &self,
         source: &ManifestSource,
@@ -313,6 +709,8 @@ impl UpdateRuntime {
     }
 
     /// Fetch the release manifest, trying the proxy sources before the official one.
+    #[cfg(test)]
+    #[expect(dead_code)]
     pub(crate) fn fetch_manifest(
         &self,
     ) -> Result<ManifestFetch<cargo_packager_updater::Update>, UpdateError> {
@@ -351,13 +749,75 @@ impl UpdateRuntime {
         ))
     }
 
+    /// Fetch the release manifest for `iocol/BongoCat-cnt`, trying the proxy
+    /// sources in order, then direct GitHub `latest.json`, and finally falling
+    /// back to the GitHub Releases API (`releases/latest`) when `latest.json`
+    /// is unavailable.
+    pub(crate) fn fetch_cnt_manifest(
+        &self,
+    ) -> Result<ManifestFetch<CntOfferedUpdate>, UpdateError> {
+        let configuration = self.configuration;
+        if !configuration.channel.is_enabled() {
+            return Err(UpdateError::new(UpdateErrorCode::EnvironmentDisabled));
+        }
+        if ReleaseVersion::parse(self.current_version).is_none() {
+            return Err(UpdateError::new(UpdateErrorCode::NotConfigured));
+        }
+        let client = build_http_client(self.current_version)?;
+        let sources = Self::manifest_sources(configuration)?;
+        let platform_key = configuration.target.manifest_platform();
+
+        let manifest_result = Self::select_manifest_source(&sources, |source| {
+            let response = client
+                .get(source.endpoint.clone())
+                .timeout(UPDATE_MANIFEST_REQUEST_TIMEOUT)
+                .send()
+                .map_err(|_| UpdateError::new(UpdateErrorCode::DownloadTransportFailed))?;
+            if response.status().as_u16() == 404 {
+                return Err(UpdateError::new(UpdateErrorCode::ReleaseFetchFailed));
+            }
+            let response = response
+                .error_for_status()
+                .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseFetchFailed))?;
+            let bytes = read_bounded_bytes(response, MAX_MANIFEST_BYTES)?;
+            parse_manifest_bytes(&bytes, self.current_version, platform_key, source.proxy)
+        });
+
+        match manifest_result {
+            Ok(fetch) => Ok(fetch),
+            Err(error) if error.code() == UpdateErrorCode::NoMatchingAsset => Err(error),
+            Err(_) => {
+                let api_url = format!(
+                    "https://api.github.com/repos/{}/{}/releases/latest",
+                    configuration.repository_owner, configuration.repository_name
+                );
+                let parsed_url = Url::parse(&api_url)
+                    .map_err(|_| UpdateError::new(UpdateErrorCode::NotConfigured))?;
+                let response = client
+                    .get(parsed_url)
+                    .header("Accept", "application/vnd.github+json")
+                    .timeout(UPDATE_MANIFEST_REQUEST_TIMEOUT)
+                    .send()
+                    .map_err(|_| UpdateError::new(UpdateErrorCode::DownloadTransportFailed))?;
+                if response.status().as_u16() == 404 {
+                    return Err(UpdateError::new(UpdateErrorCode::ReleaseFetchFailed));
+                }
+                let response = response
+                    .error_for_status()
+                    .map_err(|_| UpdateError::new(UpdateErrorCode::ReleaseFetchFailed))?;
+                let bytes = read_bounded_bytes(response, MAX_MANIFEST_BYTES)?;
+                parse_github_release_bytes(&bytes, self.current_version)
+            }
+        }
+    }
+
     pub(crate) fn check_inner(&self) -> Result<UpdateOutcome, UpdateError> {
-        match self.fetch_manifest()? {
+        match self.fetch_cnt_manifest()? {
             ManifestFetch::UpToDate => Ok(UpdateOutcome::UpToDate),
             ManifestFetch::Offered(update) => Ok(UpdateOutcome::Available {
                 release: UpdateRelease {
                     version: update.version,
-                    notes: update.body,
+                    notes: update.notes,
                 },
             }),
         }
@@ -415,33 +875,28 @@ impl UpdateRuntime {
         &self,
         observe: impl Fn(UpdateEvent),
     ) -> Result<UpdateOutcome, UpdateError> {
-        match self.fetch_manifest()? {
+        match self.fetch_cnt_manifest()? {
             ManifestFetch::UpToDate => Ok(UpdateOutcome::UpToDate),
-            ManifestFetch::Offered(update) => {
-                let version = update.version.clone();
-                let downloaded_bytes = std::cell::Cell::new(0_u64);
-                let payload = update
-                    .download_extended(
-                        |chunk, total| {
-                            let downloaded = downloaded_bytes.get().saturating_add(chunk as u64);
-                            downloaded_bytes.set(downloaded);
-                            observe(UpdateEvent::Progress(UpdateProgress {
-                                downloaded_bytes: downloaded,
-                                total_bytes: total,
-                            }));
-                        },
-                        || observe(UpdateEvent::DownloadFinished),
-                    )
-                    .map_err(|error| {
-                        let error = UpdateError::from_library(error);
-                        UpdateError::at(UpdateError::download_stage(error.code()), error.code())
-                    })?;
-                observe(UpdateEvent::Verified);
-                update.install(payload).map_err(|error| {
-                    let error = UpdateError::from_library(error);
-                    UpdateError::at(UpdateStage::Install, error.code())
-                })?;
-                Ok(UpdateOutcome::Installed { version })
+            ManifestFetch::Offered(offered) => {
+                let version = offered.version.clone();
+                let client = build_http_client(self.current_version)?;
+                let installer_path = download_and_verify_installer(&client, &offered, &observe)?;
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = version;
+                    std::process::Command::new(&installer_path)
+                        .args(["/S", "/R"])
+                        .spawn()
+                        .map_err(|_| {
+                            UpdateError::at(UpdateStage::Install, UpdateErrorCode::InstallFailed)
+                        })?;
+                    std::process::exit(0);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = installer_path;
+                    Ok(UpdateOutcome::Installed { version })
+                }
             }
         }
     }

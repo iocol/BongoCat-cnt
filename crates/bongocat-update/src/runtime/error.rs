@@ -53,6 +53,7 @@ impl UpdateError {
     /// the code decides which. Anything unrecognized is reported as a transfer
     /// failure, which is the conservative choice: it does not claim the payload was
     /// authenticated.
+    #[cfg(test)]
     pub(crate) const fn download_stage(code: UpdateErrorCode) -> UpdateStage {
         match code {
             UpdateErrorCode::SignatureInvalid => UpdateStage::Verify,
@@ -65,6 +66,7 @@ impl UpdateError {
     /// `cargo_packager_updater::Error` is `#[non_exhaustive]`, so an unrecognized
     /// variant degrades to [`UpdateErrorCode::Internal`] rather than leaking library
     /// text into the diagnostics export.
+    #[cfg(test)]
     pub(crate) fn from_library(error: cargo_packager_updater::Error) -> Self {
         use cargo_packager_updater::Error;
 

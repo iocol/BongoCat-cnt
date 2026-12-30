@@ -132,7 +132,7 @@ impl CoverCaptureRequest {
 const COMMAND_CAPACITY: usize = 64;
 const AUDIO_COMMAND_CAPACITY: usize = 16;
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(2);
-pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PRODUCT_VERSION: &str = env!("BONGOCAT_CNT_VERSION");
 
 /// PNG file signature, checked before a user-chosen image replaces a model's
 /// cover. Only the signature is verified: the cover is display artwork for the

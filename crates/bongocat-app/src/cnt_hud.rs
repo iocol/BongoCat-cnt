@@ -27,8 +27,33 @@ const CARD_SHUFFLE_ENTER_SECS: f32 = 0.38;
 const CARD_SHUFFLE_EXIT_SECS: f32 = 0.42;
 
 /// Scales the pill, details panel, and emoji tray proportionally to the cat window size.
+///
+/// Uses geometric mean of width/height ratios so square custom models stay legible
+/// while matching the standard 280x168 reference exactly.
 pub(crate) fn hud_ui_scale(logical_w: f32, logical_h: f32) -> f32 {
-    (logical_w / 280.0).min(logical_h / 168.0).clamp(0.48, 1.25)
+    let sx = (logical_w / 280.0).max(0.01);
+    let sy = (logical_h / 168.0).max(0.01);
+    let area_s = (sx * sy).sqrt();
+    area_s.min(sx * 1.22).min(sy * 1.22).clamp(0.48, 1.25)
+}
+
+/// Computes final HUD/tray scale applying the user's follow-pet toggle and percentage.
+pub(crate) fn effective_hud_ui_scale(
+    logical_w: f32,
+    logical_h: f32,
+    display: &bongocat_cnt::StatsDisplay,
+) -> f32 {
+    let pct = display.scale_percent.clamp(
+        bongocat_cnt::MIN_PILL_SCALE_PERCENT,
+        bongocat_cnt::MAX_PILL_SCALE_PERCENT,
+    );
+    let factor = f32::from(pct) / 100.0;
+    let raw = if display.follow_pet_scale {
+        hud_ui_scale(logical_w, logical_h) * factor
+    } else {
+        factor
+    };
+    raw.clamp(0.45, 2.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -208,7 +233,7 @@ pub(crate) fn render_cnt_hud(
     let scale = viewport.scale;
     let logical_w = (viewport.width as f32 / scale).max(1.0);
     let logical_h = (viewport.height as f32 / scale).max(1.0);
-    let ui_s = hud_ui_scale(logical_w, logical_h);
+    let ui_s = effective_hud_ui_scale(logical_w, logical_h, &scene.summary.display);
 
     let mut parts: Vec<RenderedPart> = Vec::with_capacity(3);
     let show_pill = scene.summary.display.visible;
@@ -1789,6 +1814,31 @@ mod tests {
         assert!(small > 0.50 && small < 0.58, "got {small}");
         assert!((hud_ui_scale(80.0, 40.0) - 0.48).abs() < 0.001);
         assert!((hud_ui_scale(1000.0, 600.0) - 1.25).abs() < 0.001);
+        let square = hud_ui_scale(200.0, 200.0);
+        assert!(square > 0.80 && square < 0.95, "got {square}");
+    }
+
+    #[test]
+    fn effective_hud_ui_scale_respects_follow_toggle_and_ratio() {
+        let follow_default = StatsDisplay::default();
+        assert!((effective_hud_ui_scale(280.0, 168.0, &follow_default) - 1.0).abs() < 0.001);
+        let follow_boost = StatsDisplay {
+            follow_pet_scale: true,
+            scale_percent: 120,
+            ..StatsDisplay::default()
+        };
+        assert!((effective_hud_ui_scale(280.0, 168.0, &follow_boost) - 1.2).abs() < 0.001);
+        assert!(
+            effective_hud_ui_scale(150.0, 90.0, &follow_boost)
+                < effective_hud_ui_scale(280.0, 168.0, &follow_boost)
+        );
+        let fixed = StatsDisplay {
+            follow_pet_scale: false,
+            scale_percent: 110,
+            ..StatsDisplay::default()
+        };
+        assert!((effective_hud_ui_scale(150.0, 90.0, &fixed) - 1.1).abs() < 0.001);
+        assert!((effective_hud_ui_scale(400.0, 300.0, &fixed) - 1.1).abs() < 0.001);
     }
 
     #[test]
@@ -1801,6 +1851,7 @@ mod tests {
             display: StatsDisplay {
                 visible: true,
                 position: "bottom-left".into(),
+                ..StatsDisplay::default()
             },
             today_date: "2026-12-29".into(),
             today_active_seconds: 3660,

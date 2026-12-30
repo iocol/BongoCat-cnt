@@ -8,7 +8,7 @@ Unicode True
   !define APP_NAME "BongoCat-cnt"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "2.4.1.1"
+  !define APP_VERSION "2.4.2.1"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "BongoCat-cnt"
@@ -35,6 +35,7 @@ SetCompressor /SOLID lzma
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
@@ -59,6 +60,7 @@ Section "Main" SecMain
   nsExec::ExecToStack 'taskkill /F /IM bongocat-app.exe'
   Pop $0
   Pop $1
+  Sleep 400
 
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\bongocat-app.exe"
@@ -80,6 +82,12 @@ Section "Main" SecMain
   WriteRegStr HKCU "${REG_UNINST}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "${REG_UNINST}" "NoModify" 1
   WriteRegDWORD HKCU "${REG_UNINST}" "NoRepair" 1
+
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/R" $R1
+  IfErrors +2 0
+    Exec '"$INSTDIR\bongocat-app.exe"'
 SectionEnd
 
 Section "Uninstall"

@@ -21,7 +21,10 @@ pub use emojis::{DEFAULT_EMOJIS, EmojiStore, MAX_EMOJIS};
 pub use events::{CntEvent, CntEventSink, noop_sink};
 pub use hud::{CalendarCell, CalendarMonthView, build_calendar_month};
 pub use paths::CntPaths;
-pub use stats::{DailyRecord, StatsDisplay, StatsSnapshot, StatsState, StatsSummary};
+pub use stats::{
+    DEFAULT_PILL_SCALE_PERCENT, DailyRecord, MAX_PILL_SCALE_PERCENT, MIN_PILL_SCALE_PERCENT,
+    StatsDisplay, StatsSnapshot, StatsState, StatsSummary,
+};
 
 use std::sync::{
     Arc,

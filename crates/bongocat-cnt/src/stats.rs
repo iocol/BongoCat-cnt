@@ -17,11 +17,27 @@ const WRITE_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const ACTIVITY_WINDOW: Duration = Duration::from_secs(5);
 const STICK_DEAD_ZONE: f32 = 0.05;
 
+pub const MIN_PILL_SCALE_PERCENT: u16 = 50;
+pub const MAX_PILL_SCALE_PERCENT: u16 = 180;
+pub const DEFAULT_PILL_SCALE_PERCENT: u16 = 100;
+
+fn default_follow_pet_scale() -> bool {
+    true
+}
+
+fn default_scale_percent() -> u16 {
+    DEFAULT_PILL_SCALE_PERCENT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsDisplay {
     pub visible: bool,
     pub position: String,
+    #[serde(default = "default_follow_pet_scale")]
+    pub follow_pet_scale: bool,
+    #[serde(default = "default_scale_percent")]
+    pub scale_percent: u16,
 }
 
 impl Default for StatsDisplay {
@@ -29,6 +45,8 @@ impl Default for StatsDisplay {
         Self {
             visible: true,
             position: "bottom-left".into(),
+            follow_pet_scale: true,
+            scale_percent: DEFAULT_PILL_SCALE_PERCENT,
         }
     }
 }
@@ -366,8 +384,11 @@ impl StatsStore {
         let Some(value) = value else {
             return Ok(StatsDisplay::default());
         };
-        let display: StatsDisplay =
+        let mut display: StatsDisplay =
             serde_json::from_str(&value).map_err(|error| format!("invalid stats display: {error}"))?;
+        display.scale_percent = display
+            .scale_percent
+            .clamp(MIN_PILL_SCALE_PERCENT, MAX_PILL_SCALE_PERCENT);
         if valid_position(&display.position) {
             Ok(display)
         } else {
@@ -703,10 +724,13 @@ impl StatsCore {
         Ok(())
     }
 
-    fn set_display(&mut self, display: StatsDisplay) -> Result<(), String> {
+    fn set_display(&mut self, mut display: StatsDisplay) -> Result<(), String> {
         if !valid_position(&display.position) {
             return Err("invalid stats display position".into());
         }
+        display.scale_percent = display
+            .scale_percent
+            .clamp(MIN_PILL_SCALE_PERCENT, MAX_PILL_SCALE_PERCENT);
         if self.snapshot.display == display {
             return Ok(());
         }
@@ -1557,6 +1581,8 @@ mod tests {
             core.set_display(StatsDisplay {
                 visible: false,
                 position: "top-right".into(),
+                follow_pet_scale: false,
+                scale_percent: 135,
             })
             .unwrap();
         }
@@ -1565,6 +1591,35 @@ mod tests {
         assert_eq!(reopened.snapshot.today_mouse_clicks, 0);
         assert!(!reopened.snapshot.display.visible);
         assert_eq!(reopened.snapshot.display.position, "top-right");
+        assert!(!reopened.snapshot.display.follow_pet_scale);
+        assert_eq!(reopened.snapshot.display.scale_percent, 135);
+    }
+
+    #[test]
+    fn legacy_display_json_defaults_and_scale_clamps() {
+        let legacy: StatsDisplay =
+            serde_json::from_str(r#"{"visible":true,"position":"bottom-left"}"#).unwrap();
+        assert!(legacy.follow_pet_scale);
+        assert_eq!(legacy.scale_percent, DEFAULT_PILL_SCALE_PERCENT);
+
+        let mut core = open_core("display-clamp", None);
+        core.set_display(StatsDisplay {
+            visible: true,
+            position: "bottom-left".into(),
+            follow_pet_scale: true,
+            scale_percent: 10,
+        })
+        .unwrap();
+        assert_eq!(core.snapshot.display.scale_percent, MIN_PILL_SCALE_PERCENT);
+
+        core.set_display(StatsDisplay {
+            visible: true,
+            position: "bottom-left".into(),
+            follow_pet_scale: false,
+            scale_percent: 999,
+        })
+        .unwrap();
+        assert_eq!(core.snapshot.display.scale_percent, MAX_PILL_SCALE_PERCENT);
     }
 
     #[test]

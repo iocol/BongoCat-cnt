@@ -68,6 +68,7 @@ jobs:
           "should_build=$shouldBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "build_profile=$buildProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BONGOCAT_CNT_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "INSTALLER_NAME=BongoCat-cnt_${ver}_x64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PORTABLE_ZIP_NAME=BongoCat-cnt_${ver}_windows-x64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "BUILD_PROFILE=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -99,8 +100,14 @@ jobs:
           cargo test -p bongocat-runtime -- pacing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Clippy check bongocat-cnt
-        run: cargo clippy -p bongocat-cnt --all-targets -- -D warnings
+      - name: Clippy check bongocat-cnt & bongocat-update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p bongocat-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p bongocat-cnt -p bongocat-update --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows x64 binary (${{ steps.meta.outputs.build_profile }})
         if: steps.meta.outputs.should_build == 'true'
@@ -146,6 +153,30 @@ jobs:
             "$root\crates\bongocat-packaging\installer\cnt-windows-x64.nsi"
           Get-Item "$env:INSTALLER_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
+      - name: Generate latest.json update manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash -Path "$env:INSTALLER_NAME" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $tag = "${{ github.ref_name }}"
+          $repo = "${{ github.repository }}"
+          $url = "https://github.com/$repo/releases/download/$tag/$env:INSTALLER_NAME"
+          $notes = "BongoCat-cnt v$env:APP_VERSION"
+          $manifest = [ordered]@{
+            version   = "$env:APP_VERSION"
+            notes     = $notes
+            pub_date  = (Get-Date).ToUniversalTime().ToString("o")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url    = $url
+                sha256 = $hash
+              }
+            }
+          } | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "latest.json"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host $manifest
+
       - name: Upload Windows x64 portable artifact
         if: steps.meta.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
@@ -167,9 +198,9 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view "$tag" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" --clobber
+            gh release upload "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" "latest.json" --clobber
           } else {
-            gh release create "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" `
+            gh release create "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" "latest.json" `
               --title "BongoCat-cnt $tag" `
               --generate-notes
           }

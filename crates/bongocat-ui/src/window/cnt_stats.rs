@@ -9,10 +9,16 @@
 
 use super::*;
 use bongocat_cnt::{
-    CalendarMonthView, StatsDisplay, StatsSummary,
+    CalendarMonthView, DEFAULT_PILL_SCALE_PERCENT, MAX_PILL_SCALE_PERCENT, MIN_PILL_SCALE_PERCENT,
+    StatsDisplay, StatsSummary,
     hud::{format_number, format_time},
 };
 use gpui_kit::component::Sizable;
+use gpui_kit::component::input::{InputEvent, NumberInput};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::{Subscription, relative};
+
+const PILL_SCALE_DETENTS: &[f32] = &[50.0, 75.0, 100.0, 125.0, 150.0, 180.0];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CntStatsSnapshot {
@@ -36,7 +42,6 @@ impl CntStatsSnapshot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CntStatsPageState {
     pub(crate) summary: Option<StatsSummary>,
     pub(crate) calendar: Option<CalendarMonthView>,
@@ -51,6 +56,12 @@ pub(crate) struct CntStatsPageState {
     pub(crate) notice: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) initialized_date: bool,
+    pub(crate) pill_scale_slider: Option<Entity<SliderState>>,
+    pub(crate) pill_scale_input: Option<Entity<InputState>>,
+    pub(crate) pill_scale_syncing: bool,
+    pub(crate) pill_scale_last_synced: Option<u16>,
+    _pill_scale_slider_sub: Option<Subscription>,
+    _pill_scale_input_sub: Option<Subscription>,
 }
 
 impl Default for CntStatsPageState {
@@ -69,7 +80,33 @@ impl Default for CntStatsPageState {
             notice: None,
             last_error: None,
             initialized_date: false,
+            pill_scale_slider: None,
+            pill_scale_input: None,
+            pill_scale_syncing: false,
+            pill_scale_last_synced: None,
+            _pill_scale_slider_sub: None,
+            _pill_scale_input_sub: None,
         }
+    }
+}
+
+fn update_display_field(
+    view: &mut SettingsView,
+    svc: &bongocat_cnt::CntService,
+    mutate: impl FnOnce(&mut StatsDisplay),
+) {
+    let mut next = view
+        .cnt_stats
+        .summary
+        .as_ref()
+        .map(|s| s.display.clone())
+        .unwrap_or_default();
+    mutate(&mut next);
+    if let Err(error) = svc.stats.set_display(next) {
+        view.cnt_stats.last_error = Some(error);
+    } else {
+        view.cnt_stats.last_error = None;
+        view.cnt_stats.refresh_from(svc);
     }
 }
 
@@ -202,6 +239,126 @@ pub(super) fn content(
         .as_ref()
         .map(|s| s.display.clone())
         .unwrap_or_default();
+    let clamped_pct = display
+        .scale_percent
+        .clamp(MIN_PILL_SCALE_PERCENT, MAX_PILL_SCALE_PERCENT);
+
+    // Lazily initialize pill scale slider and paired number input.
+    if view.cnt_stats.pill_scale_slider.is_none() || view.cnt_stats.pill_scale_input.is_none() {
+        let initial_pct = clamped_pct;
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(MIN_PILL_SCALE_PERCENT))
+                .max(f32::from(MAX_PILL_SCALE_PERCENT))
+                .step(1.0)
+                .default_value(f32::from(initial_pct))
+        });
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_pct.to_string())
+                .step(1.0)
+                .min(f64::from(MIN_PILL_SCALE_PERCENT))
+                .max(f64::from(MAX_PILL_SCALE_PERCENT))
+        });
+
+        let svc_slider = service.clone();
+        let input_for_slider = input.clone();
+        let slider_sub = cx.subscribe_in(
+            &slider,
+            window,
+            move |view, slider_entity, event: &SliderEvent, window, cx| {
+                if view.cnt_stats.pill_scale_syncing {
+                    return;
+                }
+                let SliderEvent::Change(val) = event else {
+                    return;
+                };
+                let raw = val.start();
+                let snapped = super::render::snap_slider_detent(raw, PILL_SCALE_DETENTS, 4.0);
+                let pct = (snapped.round() as i32)
+                    .clamp(i32::from(MIN_PILL_SCALE_PERCENT), i32::from(MAX_PILL_SCALE_PERCENT))
+                    as u16;
+                view.cnt_stats.pill_scale_syncing = true;
+                if (snapped - raw).abs() > 0.01 {
+                    slider_entity.update(cx, |state, cx| {
+                        state.set_value(f32::from(pct), window, cx);
+                    });
+                }
+                input_for_slider.update(cx, |state, cx| {
+                    state.set_value(SharedString::from(pct.to_string()), window, cx);
+                });
+                view.cnt_stats.pill_scale_last_synced = Some(pct);
+                view.cnt_stats.pill_scale_syncing = false;
+                update_display_field(view, &svc_slider, |d| d.scale_percent = pct);
+                cx.notify();
+            },
+        );
+
+        let svc_input = service.clone();
+        let slider_for_input = slider.clone();
+        let input_sub = cx.subscribe_in(
+            &input,
+            window,
+            move |view, input_entity, event: &InputEvent, window, cx| {
+                if view.cnt_stats.pill_scale_syncing {
+                    return;
+                }
+                if !matches!(event, InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur)
+                {
+                    return;
+                }
+                let raw_text = input_entity.read(cx).value();
+                let cleaned = raw_text.trim().trim_end_matches('%').trim();
+                let Ok(parsed) = cleaned.parse::<f64>() else {
+                    return;
+                };
+                let pct = (parsed.round() as i32)
+                    .clamp(i32::from(MIN_PILL_SCALE_PERCENT), i32::from(MAX_PILL_SCALE_PERCENT))
+                    as u16;
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && raw_text.as_ref() != pct.to_string()
+                {
+                    view.cnt_stats.pill_scale_syncing = true;
+                    input_entity.update(cx, |state, cx| {
+                        state.set_value(SharedString::from(pct.to_string()), window, cx);
+                    });
+                    view.cnt_stats.pill_scale_syncing = false;
+                }
+                if view.cnt_stats.pill_scale_last_synced == Some(pct) {
+                    return;
+                }
+                view.cnt_stats.pill_scale_syncing = true;
+                slider_for_input.update(cx, |state, cx| {
+                    state.set_value(f32::from(pct), window, cx);
+                });
+                view.cnt_stats.pill_scale_last_synced = Some(pct);
+                view.cnt_stats.pill_scale_syncing = false;
+                update_display_field(view, &svc_input, |d| d.scale_percent = pct);
+                cx.notify();
+            },
+        );
+
+        view.cnt_stats.pill_scale_slider = Some(slider);
+        view.cnt_stats.pill_scale_input = Some(input);
+        view.cnt_stats.pill_scale_last_synced = Some(initial_pct);
+        view.cnt_stats._pill_scale_slider_sub = Some(slider_sub);
+        view.cnt_stats._pill_scale_input_sub = Some(input_sub);
+    }
+
+    let pill_scale_slider = view.cnt_stats.pill_scale_slider.clone().unwrap();
+    let pill_scale_input = view.cnt_stats.pill_scale_input.clone().unwrap();
+    if !view.cnt_stats.pill_scale_syncing && view.cnt_stats.pill_scale_last_synced != Some(clamped_pct)
+    {
+        view.cnt_stats.pill_scale_syncing = true;
+        pill_scale_slider.update(cx, |state, cx| {
+            state.set_value(f32::from(clamped_pct), window, cx);
+        });
+        pill_scale_input.update(cx, |state, cx| {
+            state.set_value(SharedString::from(clamped_pct.to_string()), window, cx);
+        });
+        view.cnt_stats.pill_scale_last_synced = Some(clamped_pct);
+        view.cnt_stats.pill_scale_syncing = false;
+    }
 
     let card = |label: SharedString, value: SharedString| {
         div()
@@ -265,7 +422,6 @@ pub(super) fn content(
     for (pos_key, pos_label) in positions {
         let active = display.position == pos_key;
         let svc = service.clone();
-        let next_visible = display.visible;
         let pos_owned = pos_key.to_owned();
         pos_buttons = pos_buttons.child(
             Button::new(SharedString::from(format!("cnt-pill-pos-{pos_key}")))
@@ -277,24 +433,18 @@ pub(super) fn content(
                     ButtonVariant::Secondary
                 })
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    let next = StatsDisplay {
-                        visible: next_visible,
-                        position: pos_owned.clone(),
-                    };
-                    if let Err(error) = svc.stats.set_display(next) {
-                        view.cnt_stats.last_error = Some(error);
-                    } else {
-                        view.cnt_stats.last_error = None;
-                        view.cnt_stats.refresh_from(&svc);
-                    }
+                    let pos = pos_owned.clone();
+                    update_display_field(view, &svc, |d| d.position = pos);
                     cx.notify();
                 })),
         );
     }
 
     let toggle_svc = service.clone();
-    let toggle_pos = display.position.clone();
+    let follow_svc = service.clone();
+    let reset_scale_svc = service.clone();
     let toggle_visible = display.visible;
+    let follow_pet_scale = display.follow_pet_scale;
     let export_svc = service.clone();
     let restore_svc = service.clone();
     let open_dir_path = service.paths.data_dir.clone();
@@ -589,16 +739,8 @@ pub(super) fn content(
                     Switch::new("cnt-pill-visible")
                         .checked(display.visible)
                         .on_click(cx.listener(move |view, checked: &bool, _, cx| {
-                            let next = StatsDisplay {
-                                visible: *checked,
-                                position: toggle_pos.clone(),
-                            };
-                            if let Err(error) = toggle_svc.stats.set_display(next) {
-                                view.cnt_stats.last_error = Some(error);
-                            } else {
-                                view.cnt_stats.last_error = None;
-                                view.cnt_stats.refresh_from(&toggle_svc);
-                            }
+                            let visible = *checked;
+                            update_display_field(view, &toggle_svc, |d| d.visible = visible);
                             cx.notify();
                         })),
                 ),
@@ -617,6 +759,155 @@ pub(super) fn content(
                 )
                 .child(pos_buttons),
         )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(tokens.text)
+                                .child(if is_zh {
+                                    "跟随桌宠大小"
+                                } else {
+                                    "Follow Pet Size"
+                                }),
+                        )
+                        .child(div().text_xs().text_color(tokens.muted).child(
+                            if follow_pet_scale {
+                                if is_zh {
+                                    "开启时随桌宠缩放，下方滑块微调跟随比例"
+                                } else {
+                                    "Scales with the pet window; slider tunes the ratio"
+                                }
+                            } else if is_zh {
+                                "已解锁为固定大小，不再随桌宠缩放"
+                            } else {
+                                "Unlocked to fixed size regardless of pet window"
+                            },
+                        )),
+                )
+                .child(
+                    Switch::new("cnt-pill-follow-scale")
+                        .checked(follow_pet_scale)
+                        .on_click(cx.listener(move |view, checked: &bool, _, cx| {
+                            let follow = *checked;
+                            update_display_field(view, &follow_svc, |d| {
+                                d.follow_pet_scale = follow
+                            });
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child({
+            let span = (f32::from(MAX_PILL_SCALE_PERCENT) - f32::from(MIN_PILL_SCALE_PERCENT))
+                .max(1.0);
+            let mut ticks = div().relative().w_full().h(px(6.0));
+            for &detent in PILL_SCALE_DETENTS {
+                let frac = ((detent - f32::from(MIN_PILL_SCALE_PERCENT)) / span).clamp(0.0, 1.0);
+                ticks = ticks.child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(relative(frac))
+                        .w(px(3.0))
+                        .h(px(3.0))
+                        .ml(px(-1.5))
+                        .rounded_full()
+                        .bg(tokens.muted.opacity(0.45)),
+                );
+            }
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(tokens.muted).child(
+                    if follow_pet_scale {
+                        if is_zh {
+                            "跟随比例微调"
+                        } else {
+                            "Follow Ratio"
+                        }
+                    } else if is_zh {
+                        "固定胶囊大小"
+                    } else {
+                        "Fixed Pill Size"
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(172.0))
+                                .flex()
+                                .flex_col()
+                                .pt(px(4.0))
+                                .child(Slider::new(&pill_scale_slider).horizontal())
+                                .child(ticks),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    NumberInput::new(&pill_scale_input)
+                                        .small()
+                                        .w(px(96.0)),
+                                )
+                                .child(div().text_xs().text_color(tokens.muted).child("%")),
+                        )
+                        .child(
+                            Button::new("cnt-pill-scale-reset")
+                                .label("100%")
+                                .small()
+                                .disabled(clamped_pct == DEFAULT_PILL_SCALE_PERCENT)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.cnt_stats.pill_scale_syncing = true;
+                                    if let Some(slider) = &view.cnt_stats.pill_scale_slider {
+                                        slider.update(cx, |state, cx| {
+                                            state.set_value(
+                                                f32::from(DEFAULT_PILL_SCALE_PERCENT),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    if let Some(input) = &view.cnt_stats.pill_scale_input {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(
+                                                SharedString::from(
+                                                    DEFAULT_PILL_SCALE_PERCENT.to_string(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    view.cnt_stats.pill_scale_last_synced =
+                                        Some(DEFAULT_PILL_SCALE_PERCENT);
+                                    view.cnt_stats.pill_scale_syncing = false;
+                                    update_display_field(view, &reset_scale_svc, |d| {
+                                        d.scale_percent = DEFAULT_PILL_SCALE_PERCENT
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        })
         .child(
             div()
                 .flex()

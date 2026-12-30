@@ -8,13 +8,39 @@ use std::path::{Path, PathBuf};
 
 const WINDOWS_RESOURCE_FILE: &str = "windows/bongocat-app.rc";
 
+fn resolve_cnt_version(manifest_dir: &Path) -> String {
+    if let Ok(value) = std::env::var("BONGOCAT_CNT_VERSION") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let nsi_path = manifest_dir.join("../../crates/bongocat-packaging/installer/cnt-windows-x64.nsi");
+    if let Ok(contents) = std::fs::read_to_string(&nsi_path) {
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("!define APP_VERSION \"")
+                && let Some(version) = rest.strip_suffix('"')
+                && !version.trim().is_empty()
+            {
+                return version.trim().to_owned();
+            }
+        }
+    }
+    std::env::var("CARGO_PKG_VERSION").expect("Cargo must provide CARGO_PKG_VERSION")
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=src/product_icon_contract.rs");
+    println!("cargo::rerun-if-env-changed=BONGOCAT_CNT_VERSION");
+    println!("cargo::rerun-if-changed=../../crates/bongocat-packaging/installer/cnt-windows-x64.nsi");
     link_swift_runtime();
 
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR"),
     );
+    let cnt_version = resolve_cnt_version(&manifest_dir);
+    println!("cargo::rustc-env=BONGOCAT_CNT_VERSION={cnt_version}");
     let resources_dir = manifest_dir.join("../../resources/icons");
     validate_icon(
         &resources_dir.join("logo-macos.icns"),
@@ -39,8 +65,6 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo::rerun-if-changed={WINDOWS_RESOURCE_FILE}");
-        let version = std::env::var("CARGO_PKG_VERSION")
-            .expect("Cargo must provide CARGO_PKG_VERSION to the build script");
         let version_major = std::env::var("CARGO_PKG_VERSION_MAJOR")
             .expect("Cargo must provide CARGO_PKG_VERSION_MAJOR to the build script");
         let version_minor = std::env::var("CARGO_PKG_VERSION_MINOR")
@@ -48,7 +72,7 @@ fn main() {
         let version_patch = std::env::var("CARGO_PKG_VERSION_PATCH")
             .expect("Cargo must provide CARGO_PKG_VERSION_PATCH to the build script");
         let version_parameters = [
-            format!("VERSION=\"{version}\""),
+            format!("VERSION=\"{cnt_version}\""),
             format!("VERSION_MAJOR={version_major}"),
             format!("VERSION_MINOR={version_minor}"),
             format!("VERSION_PATCH={version_patch}"),

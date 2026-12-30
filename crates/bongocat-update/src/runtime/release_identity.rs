@@ -8,9 +8,9 @@
 //! a build behind a corporate proxy has to work without being configured twice.
 
 /// The repository that publishes BongoCat releases.
-pub const RELEASE_REPOSITORY_OWNER: &str = "ayangweb";
+pub const RELEASE_REPOSITORY_OWNER: &str = "iocol";
 
-pub const RELEASE_REPOSITORY_NAME: &str = "BongoCat";
+pub const RELEASE_REPOSITORY_NAME: &str = "BongoCat-cnt";
 
 /// The mutable branch that holds only the current signed plugin catalog.
 ///
@@ -76,7 +76,7 @@ pub const UPDATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// point is to retire a dead source quickly, not to police a slow one — and it is
 /// deliberately shorter than [`UPDATE_REQUEST_TIMEOUT`], which keeps covering the
 /// payload transfer itself.
-pub const UPDATE_MANIFEST_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const UPDATE_MANIFEST_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The GitHub proxy prefixes an update run tries, in order, before the official
 /// endpoint.

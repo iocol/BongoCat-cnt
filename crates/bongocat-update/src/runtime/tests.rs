@@ -7,9 +7,10 @@
 use super::{
     GITHUB_PROXY_PREFIXES, ManifestFetch, ManifestSource, RELEASE_BINARY_NAME, RELEASE_BUNDLE_NAME,
     RELEASE_MANIFEST_NAME, RELEASE_REPOSITORY_NAME, RELEASE_REPOSITORY_OWNER, RELEASE_SIGNING_KEY,
-    UPDATE_MANIFEST_REQUEST_TIMEOUT, UPDATE_REQUEST_TIMEOUT, UpdateError, UpdateErrorCode,
-    UpdateOutcome, UpdateProgress, UpdateRelease, UpdateRuntime, UpdateStage, UpdateUnavailability,
-    configured_signing_key, restart_command, start_updated_build,
+    ReleaseVersion, UPDATE_MANIFEST_REQUEST_TIMEOUT, UPDATE_REQUEST_TIMEOUT, UpdateError,
+    UpdateErrorCode, UpdateOutcome, UpdateProgress, UpdateRelease, UpdateRuntime, UpdateStage,
+    UpdateUnavailability, configured_signing_key, parse_github_release_bytes, parse_manifest_bytes,
+    restart_command, start_updated_build, verify_sha256_hex,
 };
 use crate::diagnostics::UpdateDiagnosticsTracker;
 use crate::release::{ReleaseChannel, ReleaseConfiguration, UpdateTargetTriple};
@@ -23,8 +24,8 @@ use cargo_packager_updater::url::Url;
 fn configuration(channel: ReleaseChannel) -> ReleaseConfiguration {
     ReleaseConfiguration {
         channel,
-        repository_owner: "ayangweb",
-        repository_name: "BongoCat",
+        repository_owner: "iocol",
+        repository_name: "BongoCat-cnt",
         binary_name: "bongocat-app",
         bundle_name: Some("BongoCat.app"),
         target: UpdateTargetTriple::Aarch64AppleDarwin,
@@ -106,7 +107,7 @@ fn the_manifest_endpoint_is_the_shared_release_manifest() {
     );
     assert_eq!(
         endpoint.as_str(),
-        "https://github.com/ayangweb/BongoCat/releases/latest/download/latest.json"
+        "https://github.com/iocol/BongoCat-cnt/releases/latest/download/latest.json"
     );
     assert_eq!(endpoint.scheme(), "https");
 
@@ -222,7 +223,7 @@ fn the_proxied_manifest_endpoint_prefixes_the_official_url() {
 
     assert_eq!(
         proxied.as_str(),
-        "https://cdn.gh-proxy.org/https://github.com/ayangweb/BongoCat/releases/latest/download/latest.json"
+        "https://cdn.gh-proxy.org/https://github.com/iocol/BongoCat-cnt/releases/latest/download/latest.json"
     );
 }
 
@@ -249,7 +250,7 @@ fn manifest_sources_try_proxies_in_order_then_the_official_endpoint() {
     );
     assert_eq!(
         official.endpoint.as_str(),
-        "https://github.com/ayangweb/BongoCat/releases/latest/download/latest.json"
+        "https://github.com/iocol/BongoCat-cnt/releases/latest/download/latest.json"
     );
 }
 
@@ -362,12 +363,12 @@ fn a_manifest_without_this_platform_stops_the_source_fallback() {
 fn download_urls_are_proxied_only_when_official_github() {
     let proxy = Some("https://cdn.gh-proxy.org");
     let github = Url::parse(
-        "https://github.com/ayangweb/BongoCat/releases/download/v0.0.0-test/BongoCat_x64.exe",
+        "https://github.com/iocol/BongoCat-cnt/releases/download/v0.0.0-test/BongoCat_x64.exe",
     )
     .expect("the announced GitHub URL parses");
     assert_eq!(
         UpdateRuntime::proxied_download_url(proxy, &github).as_str(),
-        "https://cdn.gh-proxy.org/https://github.com/ayangweb/BongoCat/releases/download/v0.0.0-test/BongoCat_x64.exe"
+        "https://cdn.gh-proxy.org/https://github.com/iocol/BongoCat-cnt/releases/download/v0.0.0-test/BongoCat_x64.exe"
     );
 
     // The official run keeps the announced URL untouched.
@@ -391,7 +392,7 @@ fn download_urls_are_proxied_only_when_official_github() {
 
     // And so is a GitHub URL that is not HTTPS.
     let insecure =
-        Url::parse("http://github.com/ayangweb/BongoCat/releases/download/v0.0.0-test/a")
+        Url::parse("http://github.com/iocol/BongoCat-cnt/releases/download/v0.0.0-test/a")
             .expect("the insecure URL parses");
     assert_eq!(
         UpdateRuntime::proxied_download_url(proxy, &insecure),
@@ -507,11 +508,11 @@ fn the_release_page_url_follows_the_release_identity() {
     let runtime = runtime_for(ReleaseChannel::Production);
     assert_eq!(
         runtime.release_page_url("1.2.3").as_deref(),
-        Some("https://github.com/ayangweb/BongoCat/releases/tag/v1.2.3")
+        Some("https://github.com/iocol/BongoCat-cnt/releases/tag/v1.2.3")
     );
     assert_eq!(
         runtime.release_page_url("v1.2.3").as_deref(),
-        Some("https://github.com/ayangweb/BongoCat/releases/tag/v1.2.3")
+        Some("https://github.com/iocol/BongoCat-cnt/releases/tag/v1.2.3")
     );
 }
 
@@ -597,4 +598,131 @@ fn the_restart_runs_the_updated_executable_with_this_process_arguments() {
         command.get_args().collect::<Vec<_>>(),
         std::env::args_os().skip(1).collect::<Vec<_>>(),
     );
+}
+
+#[test]
+fn four_part_release_versions_parse_and_compare_correctly() {
+    let v200 = ReleaseVersion::parse("v2.0.0").expect("v2.0.0 parses");
+    let v241 = ReleaseVersion::parse("2.4.1").expect("2.4.1 parses");
+    let v2411 = ReleaseVersion::parse("2.4.1.1").expect("2.4.1.1 parses");
+    let v2412 = ReleaseVersion::parse("v2.4.1.2").expect("v2.4.1.2 parses");
+    let v2501 = ReleaseVersion::parse("2.5.0.1").expect("2.5.0.1 parses");
+    let pre = ReleaseVersion::parse("2.4.1.2-rc.1").expect("prerelease parses");
+
+    assert!(v200 < v241);
+    assert!(v241 < v2411);
+    assert!(v2411 < pre);
+    assert!(pre < v2412);
+    assert!(v2412 < v2501);
+    assert!(ReleaseVersion::parse("2.4").is_none());
+    assert!(ReleaseVersion::parse("2.4.1.1.1").is_none());
+    assert!(ReleaseVersion::parse("not-a-version").is_none());
+}
+
+#[test]
+fn parse_manifest_handles_offer_proxy_up_to_date_missing_platform_and_untrusted_url() {
+    let valid_hash = "a".repeat(64);
+    let body = serde_json::json!({
+        "version": "2.4.1.2",
+        "notes": "Bug fixes",
+        "platforms": {
+            "windows-x86_64": {
+                "url": "https://github.com/iocol/BongoCat-cnt/releases/download/v2.4.1.2/BongoCat-cnt_2.4.1.2_x64.exe",
+                "sha256": valid_hash,
+            }
+        }
+    })
+    .to_string();
+
+    let offered = parse_manifest_bytes(
+        body.as_bytes(),
+        "2.4.1.1",
+        "windows-x86_64",
+        Some("https://cdn.gh-proxy.org"),
+    )
+    .expect("valid manifest should offer update");
+    let ManifestFetch::Offered(update) = offered else {
+        panic!("expected Offered");
+    };
+    assert_eq!(update.version, "2.4.1.2");
+    assert_eq!(update.notes.as_deref(), Some("Bug fixes"));
+    assert_eq!(
+        update.download_url.as_str(),
+        "https://cdn.gh-proxy.org/https://github.com/iocol/BongoCat-cnt/releases/download/v2.4.1.2/BongoCat-cnt_2.4.1.2_x64.exe"
+    );
+    assert_eq!(update.sha256.as_deref(), Some(valid_hash.as_str()));
+
+    let up_to_date = parse_manifest_bytes(body.as_bytes(), "2.4.1.2", "windows-x86_64", None)
+        .expect("equal version is up to date");
+    assert!(matches!(up_to_date, ManifestFetch::UpToDate));
+
+    let missing_platform = parse_manifest_bytes(body.as_bytes(), "2.4.1.1", "macos-aarch64", None)
+        .expect_err("missing platform must fail");
+    assert_eq!(missing_platform.code(), UpdateErrorCode::NoMatchingAsset);
+
+    let untrusted = serde_json::json!({
+        "version": "2.4.1.2",
+        "platforms": {
+            "windows-x86_64": {
+                "url": "https://evil.example/BongoCat-cnt.exe"
+            }
+        }
+    })
+    .to_string();
+    let rejected = parse_manifest_bytes(untrusted.as_bytes(), "2.4.1.1", "windows-x86_64", None)
+        .expect_err("untrusted host must be rejected");
+    assert_eq!(rejected.code(), UpdateErrorCode::ReleaseManifestInvalid);
+}
+
+#[test]
+fn parse_github_release_fallback_compares_versions_and_picks_x64_installer() {
+    let old_release = serde_json::json!({
+        "tag_name": "v2.0.0",
+        "body": "Legacy",
+        "assets": [
+            {
+                "name": "BongoCat_2.0.0_x64-setup.exe",
+                "browser_download_url": "https://github.com/iocol/BongoCat-cnt/releases/download/v2.0.0/BongoCat_2.0.0_x64-setup.exe"
+            }
+        ]
+    })
+    .to_string();
+    assert!(matches!(
+        parse_github_release_bytes(old_release.as_bytes(), "2.4.1.1").expect("parses"),
+        ManifestFetch::UpToDate
+    ));
+
+    let digest_hex = "b".repeat(64);
+    let new_release = serde_json::json!({
+        "tag_name": "v2.4.1.2",
+        "body": "Release notes",
+        "assets": [
+            {
+                "name": "BongoCat-cnt_2.4.1.2_windows-x64.zip",
+                "browser_download_url": "https://github.com/iocol/BongoCat-cnt/releases/download/v2.4.1.2/BongoCat-cnt_2.4.1.2_windows-x64.zip"
+            },
+            {
+                "name": "BongoCat-cnt_2.4.1.2_x64.exe",
+                "browser_download_url": "https://github.com/iocol/BongoCat-cnt/releases/download/v2.4.1.2/BongoCat-cnt_2.4.1.2_x64.exe",
+                "digest": format!("sha256:{digest_hex}")
+            }
+        ]
+    })
+    .to_string();
+    let ManifestFetch::Offered(update) =
+        parse_github_release_bytes(new_release.as_bytes(), "2.4.1.1").expect("offers update")
+    else {
+        panic!("expected Offered");
+    };
+    assert_eq!(update.version, "2.4.1.2");
+    assert_eq!(update.notes.as_deref(), Some("Release notes"));
+    assert!(update.download_url.as_str().ends_with("BongoCat-cnt_2.4.1.2_x64.exe"));
+    assert_eq!(update.sha256.as_deref(), Some(digest_hex.as_str()));
+}
+
+#[test]
+fn sha256_verification_helper_matches_case_insensitively_and_rejects_mismatch() {
+    let expected = "0123456789abcdef".repeat(4);
+    assert!(verify_sha256_hex(&expected.to_ascii_uppercase(), &expected));
+    assert!(!verify_sha256_hex(&"f".repeat(64), &expected));
 }
