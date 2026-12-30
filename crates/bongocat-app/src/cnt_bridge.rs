@@ -33,6 +33,8 @@ const REACTION_BEAT_DURATION: Duration = Duration::from_millis(300);
 const REACTION_FADE_OUT_DURATION: Duration = Duration::from_millis(500);
 const REACTION_PULSE_DURATION: Duration = Duration::from_millis(180);
 const FLOATING_EMOJI_DURATION: Duration = Duration::from_millis(2800);
+const DETAILS_ANIM_DURATION: Duration = Duration::from_millis(180);
+const PAGE_SWITCH_ANIM_DURATION: Duration = Duration::from_millis(180);
 const MAX_FLOATING_EMOJIS: usize = 24;
 const MAX_REACTION_QUEUE: usize = 32;
 
@@ -77,6 +79,11 @@ struct CntLiveState {
     last_pulse_active: bool,
     details_open: bool,
     details_page: u8,
+    page_anim_from: f32,
+    page_anim_started_at: Option<Instant>,
+    buddy_scroll_offset: usize,
+    details_anim_from: f32,
+    details_anim_started_at: Option<Instant>,
     emoji_bar_peer: Option<String>,
     hovered_target: Option<String>,
     is_gamepad_mode: bool,
@@ -103,6 +110,11 @@ impl Default for CntLiveState {
             last_pulse_active: false,
             details_open: false,
             details_page: 0,
+            page_anim_from: 0.0,
+            page_anim_started_at: None,
+            buddy_scroll_offset: 0,
+            details_anim_from: 0.0,
+            details_anim_started_at: None,
             emoji_bar_peer: None,
             hovered_target: None,
             is_gamepad_mode: false,
@@ -167,6 +179,7 @@ impl CntBridge {
                     }) {
                         state.emoji_bar_peer = None;
                     }
+                    clamp_buddy_scroll(&mut state);
                     state.buddy_status = Some(status);
                     state.dirty = true;
                 }
@@ -177,6 +190,7 @@ impl CntBridge {
                     }) {
                         state.emoji_bar_peer = None;
                     }
+                    clamp_buddy_scroll(&mut state);
                     state.dirty = true;
                 }
                 CntEvent::BuddyRelationship(rel) => {
@@ -203,6 +217,7 @@ impl CntBridge {
                         {
                             state.emoji_bar_peer = None;
                         }
+                        clamp_buddy_scroll(&mut state);
                         state.dirty = true;
                     }
                 }
@@ -272,11 +287,14 @@ impl CntBridge {
         Arc::clone(&self.service)
     }
 
-    /// Returns true while a capsule card-shuffle or rising emoji fountain is
-    /// animating or waiting for queued rhythm beats.
+    /// Returns true while a capsule card-shuffle, rising emoji fountain,
+    /// details popover scale transition, or Today/Buddies morph is animating.
     pub(crate) fn is_animating_reaction(&self) -> bool {
         let now = Instant::now();
         self.live.lock().ok().is_some_and(|state| {
+            if current_details_anim(&state, now).1 || current_page_anim(&state, now).1 {
+                return true;
+            }
             if !state.reaction_queue.is_empty() || !state.floating_emojis.is_empty() {
                 return true;
             }
@@ -324,7 +342,7 @@ impl CntBridge {
         let ui_s = crate::cnt_hud::effective_hud_ui_scale(logical_w, logical_h, &display);
         Some(ReactionTraySpec {
             emojis,
-            target_nickname: peer.nickname.clone(),
+            target_nickname: peer.client_id.clone(),
             scale: self.last_viewport.scale * ui_s,
         })
     }
@@ -488,47 +506,71 @@ impl CntBridge {
         while let Ok(interaction) = self.proxy_interaction_receiver.try_recv() {
             if interaction.plugin == CNT_PLUGIN_ID {
                 if let Ok(mut state) = self.live.lock() {
+                    let event_now = Instant::now();
                     match interaction.id.as_str() {
                         "panel_right_click" => {
                             if !state.details_open {
-                                state.details_open = true;
-                                state.details_page = 0;
+                                state.buddy_scroll_offset = 0;
                                 state.emoji_bar_peer = None;
+                                set_details_page(&mut state, 0, false, event_now);
+                                set_details_open(&mut state, true, event_now);
                             } else {
-                                state.details_open = false;
                                 state.emoji_bar_peer = None;
+                                set_details_open(&mut state, false, event_now);
                             }
-                            state.dirty = true;
                         }
                         "pill_toggle" => {
                             if !state.details_open {
-                                state.details_open = true;
                                 state.emoji_bar_peer = None;
-                                state.details_page = if state.peers.iter().any(|p| p.online) {
+                                state.buddy_scroll_offset = 0;
+                                let target_page = if state.peers.iter().any(|p| p.online) {
                                     1
                                 } else {
                                     0
                                 };
+                                set_details_page(&mut state, target_page, false, event_now);
+                                set_details_open(&mut state, true, event_now);
                             } else {
-                                state.details_open = false;
                                 state.emoji_bar_peer = None;
+                                set_details_open(&mut state, false, event_now);
                             }
-                            state.dirty = true;
                         }
                         "tab_today" => {
-                            state.details_page = 0;
                             state.emoji_bar_peer = None;
-                            state.dirty = true;
+                            let animate = state.details_open;
+                            set_details_page(&mut state, 0, animate, event_now);
                         }
                         "tab_buddies" => {
-                            state.details_page = 1;
+                            state.buddy_scroll_offset = 0;
                             state.emoji_bar_peer = None;
-                            state.dirty = true;
+                            let animate = state.details_open;
+                            set_details_page(&mut state, 1, animate, event_now);
                         }
-                        "panel_wheel" | "page_next" => {
+                        "panel_wheel_up" => {
+                            if state.details_open && state.details_page % 2 == 1 {
+                                let next = state.buddy_scroll_offset.saturating_sub(1);
+                                if next != state.buddy_scroll_offset {
+                                    state.buddy_scroll_offset = next;
+                                    state.dirty = true;
+                                }
+                            }
+                        }
+                        "panel_wheel_down" => {
+                            if state.details_open && state.details_page % 2 == 1 {
+                                let max_offset = max_buddy_scroll_offset(&state.peers);
+                                let next = (state.buddy_scroll_offset + 1).min(max_offset);
+                                if next != state.buddy_scroll_offset {
+                                    state.buddy_scroll_offset = next;
+                                    state.dirty = true;
+                                }
+                            }
+                        }
+                        "page_next" => {
                             state.emoji_bar_peer = None;
-                            state.details_page = (state.details_page + 1) % 2;
-                            state.dirty = true;
+                            state.buddy_scroll_offset = 0;
+                            let next_page = state.details_page.wrapping_add(1) % 2;
+                            let animate = state.details_open;
+                            set_details_page(&mut state, next_page, animate, event_now);
                         }
                         "details_body" => {}
                         "outside_click" => {
@@ -550,9 +592,8 @@ impl CntBridge {
                             }
                         }
                         "details_close" => {
-                            state.details_open = false;
                             state.emoji_bar_peer = None;
-                            state.dirty = true;
+                            set_details_open(&mut state, false, event_now);
                         }
                         id if id.starts_with("peer_select:") => {
                             if let Some(rest) = id.strip_prefix("peer_select:") {
@@ -742,7 +783,19 @@ impl CntBridge {
                 .as_ref()
                 .filter(|r| r.expires_at > now)
                 .cloned();
-            let animating_now = !state.floating_emojis.is_empty()
+            let (details_anim, details_animating) = current_details_anim(&state, now);
+            if !details_animating {
+                state.details_anim_started_at = None;
+                state.details_anim_from = if state.details_open { 1.0 } else { 0.0 };
+            }
+            let (details_page_anim, page_animating) = current_page_anim(&state, now);
+            if !page_animating {
+                state.page_anim_started_at = None;
+                state.page_anim_from = if state.details_page % 2 == 1 { 1.0 } else { 0.0 };
+            }
+            let animating_now = details_animating
+                || page_animating
+                || !state.floating_emojis.is_empty()
                 || active_reaction.as_ref().is_some_and(|r| {
                     now.saturating_duration_since(r.started_at) < REACTION_POP_IN_DURATION
                         || now.saturating_duration_since(r.last_beat_at) < REACTION_BEAT_DURATION
@@ -782,6 +835,9 @@ impl CntBridge {
                     state.floating_emojis.clone(),
                     state.details_open,
                     state.details_page,
+                    details_page_anim,
+                    state.buddy_scroll_offset,
+                    details_anim,
                     state.emoji_bar_peer.clone(),
                     state.hovered_target.clone(),
                     state.is_gamepad_mode,
@@ -802,6 +858,9 @@ impl CntBridge {
             floating_emojis,
             details_open,
             details_page,
+            details_page_anim,
+            buddy_scroll_offset,
+            details_anim,
             emoji_bar_peer,
             hovered_target,
             is_gamepad,
@@ -841,6 +900,9 @@ impl CntBridge {
                 is_gamepad,
                 details_open,
                 details_page,
+                details_page_anim,
+                buddy_scroll_offset,
+                details_anim,
                 emoji_bar_peer: emoji_bar_peer.as_deref(),
                 hovered_target: hovered_target.as_deref(),
                 bubble,
@@ -860,6 +922,75 @@ impl CntBridge {
         };
         self.proxy_producer.publish(merged);
     }
+}
+
+fn max_buddy_scroll_offset(peers: &[PeerInfo]) -> usize {
+    let online_count = peers.iter().filter(|p| p.online).count();
+    online_count.saturating_sub(online_count.min(3))
+}
+
+fn clamp_buddy_scroll(state: &mut CntLiveState) {
+    let max_offset = max_buddy_scroll_offset(&state.peers);
+    if state.buddy_scroll_offset > max_offset {
+        state.buddy_scroll_offset = max_offset;
+    }
+}
+
+fn current_details_anim(state: &CntLiveState, now: Instant) -> (f32, bool) {
+    let target = if state.details_open { 1.0 } else { 0.0 };
+    let Some(started_at) = state.details_anim_started_at else {
+        return (target, false);
+    };
+    let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
+    let total = DETAILS_ANIM_DURATION.as_secs_f32().max(0.001);
+    if elapsed >= total {
+        return (target, false);
+    }
+    let t = (elapsed / total).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let value = state.details_anim_from + (target - state.details_anim_from) * ease;
+    (value.clamp(0.0, 1.0), true)
+}
+
+fn current_page_anim(state: &CntLiveState, now: Instant) -> (f32, bool) {
+    let target = if state.details_page % 2 == 1 { 1.0 } else { 0.0 };
+    let Some(started_at) = state.page_anim_started_at else {
+        return (target, false);
+    };
+    let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
+    let total = PAGE_SWITCH_ANIM_DURATION.as_secs_f32().max(0.001);
+    if elapsed >= total {
+        return (target, false);
+    }
+    let t = (elapsed / total).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let value = state.page_anim_from + (target - state.page_anim_from) * ease;
+    (value.clamp(0.0, 1.0), true)
+}
+
+fn set_details_page(state: &mut CntLiveState, page: u8, animate: bool, now: Instant) {
+    let next = page % 2;
+    let target = if next == 1 { 1.0 } else { 0.0 };
+    if animate && state.details_page != next {
+        state.page_anim_from = current_page_anim(state, now).0;
+        state.page_anim_started_at = Some(now);
+    } else if !animate {
+        state.page_anim_from = target;
+        state.page_anim_started_at = None;
+    }
+    state.details_page = next;
+    state.dirty = true;
+}
+
+fn set_details_open(state: &mut CntLiveState, open: bool, now: Instant) {
+    if state.details_open == open {
+        return;
+    }
+    let (current, _) = current_details_anim(state, now);
+    state.details_anim_from = current;
+    state.details_open = open;
+    state.details_anim_started_at = Some(now);
+    state.dirty = true;
 }
 
 fn enqueue_reaction(state: &mut CntLiveState, reaction: &BuddyReaction, now: Instant) {

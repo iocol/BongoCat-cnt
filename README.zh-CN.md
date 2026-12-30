@@ -1,148 +1,82 @@
-![BongoCat](https://socialify.git.ci/ayangweb/BongoCat/image?font=JetBrains+Mono&forks=1&issues=1&language=1&logo=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Fopenplatform%2F8b37066049da62a8e6d105363472ef72fe2e435b.png&name=1&owner=1&pattern=Brick+Wall&pulls=1&stargazers=1&theme=Auto)
-
 <div align="center">
 
-[English](README.md) | 简体中文 | [日本語](README.ja.md)
+# BongoCat-cnt
+
+**轻量、低占用的纯 Rust + GPUI Windows 桌宠陪伴应用**
+
+简体中文 | [English](README.en.md)
+
+<p>
+  <a href="https://github.com/iocol/BongoCat-cnt/releases/latest"><img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" /></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/iocol/BongoCat-cnt?style=flat-square" /></a>
+  <a href="https://github.com/iocol/BongoCat-cnt/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/iocol/BongoCat-cnt?label=release&style=flat-square" /></a>
+  <a href="https://github.com/iocol/BongoCat-cnt/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/iocol/BongoCat-cnt/total?style=flat-square" /></a>
+</p>
 
 </div>
 
-<div align="center">
-  <div>
-    <a href="https://github.com/ayangweb/BongoCat/releases"><img alt="Windows" src="https://img.shields.io/badge/-Windows-blue?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB0PSIxNzI2MzA1OTcxMDA2IiBjbGFzcz0iaWNvbiIgdmlld0JveD0iMCAwIDEwMjQgMTAyNCIgdmVyc2lvbj0iMS4xIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHAtaWQ9IjE1NDgiIHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4Ij48cGF0aCBkPSJNNTI3LjI3NTU1MTYxIDk2Ljk3MTAzMDEzdjM3My45OTIxMDY2N2g0OTQuNTEzNjE5NzVWMTUuMDI2NzU3NTN6TTUyNy4yNzU1NTE2MSA5MjguMzIzNTA4MTVsNDk0LjUxMzYxOTc1IDgwLjUyMDI4MDQ5di00NTUuNjc3NDcxNjFoLTQ5NC41MTM2MTk3NXpNNC42NzA0NTEzNiA0NzAuODMzNjgyOTdINDIyLjY3Njg1OTI1VjExMC41NjM2ODE5N2wtNDE4LjAwNjQwNzg5IDY5LjI1Nzc5NzUzek00LjY3MDQ1MTM2IDg0Ni43Njc1OTcwM0w0MjIuNjc2ODU5MjUgOTE0Ljg2MDMxMDEzVjU1My4xNjYzMTcwM0g0LjY3MDQ1MTM2eiIgcC1pZD0iMTU0OSIgZmlsbD0iI2ZmZmZmZiI+PC9wYXRoPjwvc3ZnPg==" /></a>
-    <a href="https://github.com/ayangweb/BongoCat/releases"><img alt="macOS" src="https://img.shields.io/badge/-macOS-black?style=flat-square&logo=apple&logoColor=white" /></a>
-  </div>
+`BongoCat-cnt` 基于开源项目 [`ayangweb/BongoCat`](https://github.com/ayangweb/BongoCat)（**`v2.4.2`**，纯 Rust + GPUI）构建，灵感源自 [`Bongo-Cat-Mver`](https://github.com/MMmmmoko/Bongo-Cat-Mver)。在保留原生 Live2D 渲染、自定义模型与官方插件生态的同时，针对 **Windows x64** 做了深度低占用优化，并扩展了 **按键统计、42 格机械键帽日历、好友联机互动、表情托盘及应用内自动更新**。
 
-  <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/github/license/ayangweb/BongoCat?style=flat-square" /></a>
-    <a href="https://github.com/ayangweb/BongoCat/releases/latest"><img src="https://img.shields.io/github/v/release/ayangweb/BongoCat?label=release&sort=semver&style=flat-square" /></a>
-    <a href="https://github.com/ayangweb/BongoCat/releases"><img src="https://img.shields.io/github/downloads/ayangweb/BongoCat/total?style=flat-square" /></a>
-  </p>
+---
 
-  <p>
-    <a href="https://trendshift.io/developers/8507" target="_blank"><img src="https://trendshift.io/api/badge/developers/8507" alt="ayangweb | Trendshift" width="250" height="55" /></a>
-    <a href="https://trendshift.io/repositories/14605" target="_blank"><img src="https://trendshift.io/api/badge/repositories/14605" alt="ayangweb%2FBongoCat | Trendshift" width="250" height="55" /></a>
-    <a href="https://hellogithub.com/repository/7d23863fd4be47b39e816193ded385c9" target="_blank">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=7d23863fd4be47b39e816193ded385c9&claim_uid=5ihRVIuTYBmSGtQ&theme=dark" />
-        <source media="(prefers-color-scheme: light)" srcset="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=7d23863fd4be47b39e816193ded385c9&claim_uid=5ihRVIuTYBmSGtQ&theme=neutral" />
-        <img alt="HelloGitHub" src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=7d23863fd4be47b39e816193ded385c9&claim_uid=5ihRVIuTYBmSGtQ&theme=neutral" width="250" height="55" />
-      </picture>
-    </a>
-  </p>
-</div>
+## 核心特性
 
-<table width="100%">
-  <thead>
-    <tr>
-      <th width="50%" align="center">macOS</th>
-      <th width="50%" align="center">Windows</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td width="50%" align="center"><img src="https://i0.hdslb.com/bfs/openplatform/56f72568579bb44284382fe1f9b9049a700282d3.png" alt="macOS" width="100%" /></td>
-      <td width="50%" align="center"><img src="https://i0.hdslb.com/bfs/openplatform/65129576aa3062f840d0640c060298c1d52b9be2.png" alt="Windows" width="100%" /></td>
-    </tr>
-  </tbody>
-</table>
+- **纯 Rust + GPUI 原生轻量底座**：单进程运行，**零 WebView2、免管理员 UAC、零外部 DLL 依赖**；采用 DirectWrite + D3D11 原生渲染与 **0-FPS 空闲停帧**，无输入静置时大幅降低 CPU/GPU 占用，唤醒零延迟。
+- **桌宠统计胶囊与直觉化 HUD**：
+  - 实时低延迟显示键鼠 / 手柄计数，支持 4 个屏幕角落切换与显隐开关。
+  - **跟随桌宠大小 + 自定义缩放**：默认按宽高几何平均自动跟随桌宠窗口（方形自定义模型同样协调），支持磁吸刻度滑块微调跟随比例（`50%–180%`），或关闭跟随解锁为固定大小；胶囊、详情面板与底部表情托盘同步生效。
+  - **直觉化交互**：左键点击胶囊展开/收起面板，顶部 `今日 | 好友 N` 分段标签切换（支持滚轮翻页），整行选中好友并打开底部表情栏，悬停高亮预选 + 手型光标。
+- **统计与 42 格机械键帽日历**：
+  - 使用本地 SQLite WAL 持久化，完整兼容 `%APPDATA%\com.ayangweb.BongoCat` 历史数据。
+  - 内置 42 格（6×7）月度热力图日历（键帽底座与悬停 Q 弹弹簧放大），支持导入/导出 JSON、安全备份恢复与二次确认重置。
+- **好友联机与表情互动**：
+  - 基于 Ed25519 WebSocket v2 协议，带心跳看门狗防误判假离线，支持一键拉黑并即时拦截与本地持久化。
+  - 内置 OpenMoji 3,333 个表情 9 大分类库（含中文提示）、管理/拖拽排序/批量删除；收到表情时通过 **叠卡抽换** 翻页动画提示，并支持 `×N` 节奏连发与桌宠下方圆角表情托盘。
+- **应用内自动检查更新**：
+  - 自动检查本仓库 `iocol/BongoCat-cnt` 最新 Release（插件中心仍保留官方目录），支持 3/4 段版本号与国内代理加速。
+  - 流式下载安装包并校验 **SHA-256**，通过后调用 NSIS `/S /R` 静默覆盖升级并自动重启（同时保留 Release 网页链接）。
+- **自定义模型与插件生态**：兼容官方 Live2D `.moc3` 模型导入与跨手按键贴图绑定，内置官方插件中心。
 
-BongoCat 是一款面向 Windows 和 macOS 的桌面陪伴应用。一只 Live2D 小猫住在你的屏幕上，眼神和爪子会跟着鼠标移动，你按下的每个按键、鼠标键和手柄按键它都会有反应。你可以换上自己的模型，把窗口拖到任何位置，需要的时候它就安静地待在一边。
+---
 
-灵感来自 [MMmmmoko](https://github.com/MMmmmoko) 的 [Bongo-Cat-Mver](https://github.com/MMmmmoko/Bongo-Cat-Mver)。
+## 下载与安装
 
-## 功能介绍
+前往 **[Releases 页面](https://github.com/iocol/BongoCat-cnt/releases/latest)** 下载最新版本：
 
-- 适配 macOS、Windows。
-- 根据键盘、鼠标或手柄的操作，同步对应的动作。
-- 支持导入自定义模型，自由打造专属猫咪形象。
-- 完全开源，代码公开透明，绝不收集任何用户数据。
-- 支持离线运行，无需联网，保护用户隐私。
+- **`BongoCat-cnt_<版本>_x64.exe`（推荐）**：免 UAC 当前用户安装包，自动创建快捷方式与卸载项，升级/卸载均保留 `%APPDATA%\com.ayangweb.BongoCat` 全部用户数据。
+- **`BongoCat-cnt_<版本>_windows-x64.zip`**：绿色免安装便携压缩包，解压即用。
+- **`latest.json`**：应用内自动更新清单（含 SHA-256 校验值）。
+
+> 系统要求：Windows 10 / 11（64 位；ARM64 可通过仿真运行 x64 版本）。
+
+---
+
+## 自建好友中继服务端
+
+仓库 `server/` 目录提供了与客户端 v2 协议匹配的 WebSocket 好友中继服务端（支持 Ed25519 挑战签名认证、关系/黑名单同步、表情连发透传与 systemd 部署脚本）。部署与配置详见 [`server/README.md`](server/README.md)。
+
+---
+
+## 开发与云端构建
+
+- **默认分支**：`main`（`master` 保留为早期 2.x 归档分支）。
+- **版本规范**：跟随上游官方主版本号采用 4 段数字命名（例如基于官方 `2.4.2` 的首个版本为 **`v2.4.2.1`**，后续小修为 `v2.4.2.2`），避免与官方标签冲突。
+- **GitHub Actions（`.github/workflows/cnt-windows-ci.yml`）**：
+  - `pull_request`（纯文档改动自动跳过）：自动运行单元测试与 `clippy -D warnings` 合规检查。
+  - `workflow_dispatch` 手动触发：可选 `fast-test`（快速测试包）或 `release`（完整 Fat LTO）编译并上传 Artifacts。
+  - `push` `v*` 标签：运行完整测试、编译 `release` 正式包，自动生成 `latest.json` 并发布 GitHub Release。
+- 架构说明与同步上游指南请参阅 [`FORK_ARCHITECTURE.md`](FORK_ARCHITECTURE.md)。
+
+---
 
 ## 更多模型
 
-你可以在 [Awesome-BongoCat](https://github.com/ayangweb/Awesome-BongoCat) 里浏览、下载更多猫咪模型，或分享自己的创作。
+你可以在 [`Awesome-BongoCat`](https://github.com/ayangweb/Awesome-BongoCat) 浏览和下载更多社区 Live2D 模型。
 
-## 社区交流
+---
 
-<table>
-  <thead>
-    <tr>
-      <th>QQ 群 1</th>
-      <th>QQ 群 2</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>
-        <a href="https://qm.qq.com/q/AS3gNv2Vzy">
-          <picture>
-            <source
-              media="(prefers-color-scheme: dark)"
-              srcset="https://i0.hdslb.com/bfs/openplatform/8ecdc4982ab01b59d7731fcca3ec26631a274560.png"
-            />
-            <source
-              media="(prefers-color-scheme: light)"
-              srcset="https://i0.hdslb.com/bfs/openplatform/09f56580397063e1819c4c2ed63d07dee12720e1.png"
-            />
-            <img
-              alt="QQ 群 1"
-              src="https://i0.hdslb.com/bfs/openplatform/09f56580397063e1819c4c2ed63d07dee12720e1.png"
-              height="250"
-            />
-          </picture>
-        </a>
-      </td>
-      <td>
-        <a href="https://qm.qq.com/q/TmltLAod2O">
-          <picture>
-            <source
-              media="(prefers-color-scheme: dark)"
-              srcset="https://i0.hdslb.com/bfs/openplatform/473c522487ff33e0f32b15466aeb0734f17161c8.png"
-            />
-            <source
-              media="(prefers-color-scheme: light)"
-              srcset="https://i0.hdslb.com/bfs/openplatform/d5ae8c5af6ae1d0a1f066705ee822d1287384cf6.png"
-            />
-            <img
-              alt="QQ 群 2"
-              src="https://i0.hdslb.com/bfs/openplatform/d5ae8c5af6ae1d0a1f066705ee822d1287384cf6.png"
-              height="250"
-            />
-          </picture>
-        </a>
-      </td>
-    </tr>
-  </tbody>
-</table>
+## 致谢与开源协议
 
-## 赞赏
-
-每一份认可都值得被珍视！赞赏随缘，心意无价，谢谢你的支持 ❤️
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://i0.hdslb.com/bfs/openplatform/e7438bff14cdfb6bfd0feacbb482f99ea4093294.png" />
-  <source media="(prefers-color-scheme: light)" srcset="https://i0.hdslb.com/bfs/openplatform/da55cc3ec1556580c91e59f589792866c998c7c6.png" />
-  <img alt="微信赞赏码" src="https://i0.hdslb.com/bfs/openplatform/da55cc3ec1556580c91e59f589792866c998c7c6.png" height="250" />
-</picture>
-
-## 贡献指南
-
-感谢大家为 BongoCat 做出的贡献！如果也希望为 BongoCat 添砖加瓦，请查阅[贡献指南](CONTRIBUTING.zh-CN.md)。
-
-<a href="https://openomy.com/ayangweb/BongoCat" target="_blank" style="display: block; width: 100%;" align="center">
-  <img src="https://openomy.com/svg?repo=ayangweb/BongoCat&chart=bubble" alt="贡献者排行榜" style="display: block; width: 100%;" />
-</a>
-
-## 历史星标
-
-<a href="https://www.star-history.com/#ayangweb/BongoCat&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ayangweb/BongoCat&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ayangweb/BongoCat&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ayangweb/BongoCat&type=Date" />
- </picture>
-</a>
-
-## 开源协议
-
-BongoCat 基于 [Apache License 2.0](LICENSE) 开源。
+- 感谢 [`ayangweb/BongoCat`](https://github.com/ayangweb/BongoCat) 提供优秀的纯 Rust + GPUI 基础架构。
+- 感谢 [`MMmmmoko/Bongo-Cat-Mver`](https://github.com/MMmmmoko/Bongo-Cat-Mver) 带来的项目灵感。
+- 本项目基于 [Apache License 2.0](LICENSE) 开源。

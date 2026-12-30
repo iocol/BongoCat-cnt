@@ -335,10 +335,18 @@ pub(crate) unsafe extern "system" fn window_proc(
                     && target.id != "pill_toggle"
                     && let Some(sender) = &state.plugin_interaction_sender
                 {
-                    let _ = sender.try_send(OverlayPluginInteraction {
-                        plugin: "com.bongocat.cnt".to_owned(),
-                        id: "panel_wheel".to_owned(),
-                    });
+                    let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+                    if delta != 0 {
+                        let id = if delta > 0 {
+                            "panel_wheel_up"
+                        } else {
+                            "panel_wheel_down"
+                        };
+                        let _ = sender.try_send(OverlayPluginInteraction {
+                            plugin: "com.bongocat.cnt".to_owned(),
+                            id: id.to_owned(),
+                        });
+                    }
                     return LRESULT(0);
                 }
             }

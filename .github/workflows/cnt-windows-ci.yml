@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "Build profile (fast-test for quick CI, release for full Fat LTO)"
+        description: "Build profile (fast-test for quick CI, release for Thin LTO release build)"
         required: false
         default: "fast-test"
         type: choice
@@ -25,55 +25,40 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows-x64:
-    name: Test & Build Windows x64 Portable
+  check:
+    name: Unit Tests & Clippy (Windows x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Resolve version & build mode
-        id: meta
+      - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $isTag = "${{ github.ref }}" -like "refs/tags/v*"
-          $isManual = "${{ github.event_name }}" -eq "workflow_dispatch"
-
-          if ($isTag) {
-            $ver = "${{ github.ref_name }}".TrimStart('v')
-          } else {
-            $nsi = Get-Content "crates/bongocat-packaging/installer/cnt-windows-x64.nsi" -Raw
-            if ($nsi -match '!define APP_VERSION "([^"]+)"') {
-              $ver = $Matches[1]
-            } else {
-              throw "Could not parse APP_VERSION from cnt-windows-x64.nsi"
-            }
+          $ErrorActionPreference = 'Continue'
+          try {
+            $paths = @(
+              "${{ github.workspace }}",
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.rustup",
+              "$env:TEMP"
+            )
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Write-Host "Added Defender exclusion paths: $($paths -join ', ')"
+          } catch {
+            Write-Host "Skipping Defender exclusion paths: $($_.Exception.Message)"
           }
-
-          $shouldBuild = if ($isTag -or $isManual) { "true" } else { "false" }
-          $buildProfile = if ($isTag -or "${{ github.event.inputs.profile }}" -eq "release") {
-            "release"
-          } elseif ($isManual) {
-            "fast-test"
-          } else {
-            "check"
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Write-Host "Disabled Defender real-time monitoring for ephemeral runner."
+          } catch {
+            Write-Host "Skipping DisableRealtimeMonitoring: $($_.Exception.Message)"
           }
-
-          "should_build=$shouldBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "build_profile=$buildProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "BONGOCAT_CNT_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "INSTALLER_NAME=BongoCat-cnt_${ver}_x64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PORTABLE_ZIP_NAME=BongoCat-cnt_${ver}_windows-x64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "BUILD_PROFILE=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TARGET_SUBDIR=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Resolved APP_VERSION=$ver, SHOULD_BUILD=$shouldBuild, BUILD_PROFILE=$buildProfile"
 
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
@@ -83,10 +68,28 @@ jobs:
       - name: Ensure pinned target is installed
         run: rustup target add x86_64-pc-windows-msvc
 
+      - name: Enable lld-link when available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @()
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates += $cmd.Source }
+          $candidates += "C:\Program Files\LLVM\bin\lld-link.exe"
+          $sysroot = (rustc --print sysroot).Trim()
+          $candidates += Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+          $lld = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using lld-link: $lld"
+          } else {
+            Write-Host "lld-link not found; falling back to default MSVC link.exe"
+          }
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "windows-x64-${{ steps.meta.outputs.build_profile }}"
+          shared-key: "windows-x64-check"
           cache-on-failure: true
 
       - name: Run unit tests
@@ -99,18 +102,116 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p bongocat-runtime -- pacing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p bongocat-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clippy check bongocat-cnt & bongocat-update
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test -p bongocat-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy -p bongocat-cnt -p bongocat-update --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  build:
+    name: Build & Package Windows x64
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version & build mode
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isTag = "${{ github.ref }}" -like "refs/tags/v*"
+
+          if ($isTag) {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $nsi = Get-Content "crates/bongocat-packaging/installer/cnt-windows-x64.nsi" -Raw
+            if ($nsi -match '!define APP_VERSION "([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              throw "Could not parse APP_VERSION from cnt-windows-x64.nsi"
+            }
+          }
+
+          $buildProfile = if ($isTag -or "${{ github.event.inputs.profile }}" -eq "release") {
+            "release"
+          } else {
+            "fast-test"
+          }
+
+          "build_profile=$buildProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BONGOCAT_CNT_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_NAME=BongoCat-cnt_${ver}_x64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PORTABLE_ZIP_NAME=BongoCat-cnt_${ver}_windows-x64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BUILD_PROFILE=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TARGET_SUBDIR=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($buildProfile -eq 'release') {
+            "CARGO_PROFILE_RELEASE_LTO=thin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          Write-Host "Resolved APP_VERSION=$ver, BUILD_PROFILE=$buildProfile"
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $paths = @(
+              "${{ github.workspace }}",
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.rustup",
+              "$env:TEMP"
+            )
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Write-Host "Added Defender exclusion paths: $($paths -join ', ')"
+          } catch {
+            Write-Host "Skipping Defender exclusion paths: $($_.Exception.Message)"
+          }
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Write-Host "Disabled Defender real-time monitoring for ephemeral runner."
+          } catch {
+            Write-Host "Skipping DisableRealtimeMonitoring: $($_.Exception.Message)"
+          }
+
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Ensure pinned target is installed
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Enable lld-link when available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @()
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates += $cmd.Source }
+          $candidates += "C:\Program Files\LLVM\bin\lld-link.exe"
+          $sysroot = (rustc --print sysroot).Trim()
+          $candidates += Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+          $lld = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using lld-link: $lld"
+          } else {
+            Write-Host "lld-link not found; falling back to default MSVC link.exe"
+          }
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-x64-build-${{ steps.meta.outputs.build_profile }}-thin"
+          cache-on-failure: true
+
       - name: Build Windows x64 binary (${{ steps.meta.outputs.build_profile }})
-        if: steps.meta.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -122,20 +223,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable Windows x64 ZIP
-        if: steps.meta.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $out = "dist-portable"
+          $assets = "release-assets"
           if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          if (Test-Path $assets) { Remove-Item -Recurse -Force $assets }
+          New-Item -ItemType Directory -Force -Path $out, $assets | Out-Null
           Copy-Item "target\$env:TARGET_SUBDIR\bongocat-app.exe" "$out\bongocat-app.exe"
           Copy-Item -Recurse "resources" "$out\resources"
-          Compress-Archive -Path "$out\*" -DestinationPath "$env:PORTABLE_ZIP_NAME" -Force
-          Get-Item "$env:PORTABLE_ZIP_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+          Compress-Archive -Path "$out\*" -DestinationPath "$assets\$env:PORTABLE_ZIP_NAME" -Force
+          Get-Item "$assets\$env:PORTABLE_ZIP_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Build NSIS installer (zero-UAC per-user)
-        if: steps.meta.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -145,20 +246,23 @@ jobs:
             $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
           }
           $root = (Get-Location).Path
+          $installerPath = Join-Path $root "release-assets\$env:INSTALLER_NAME"
           makensis /V2 `
             /DAPP_VERSION="$env:APP_VERSION" `
             /DDIST_DIR="$root\dist-portable" `
             /DICON_FILE="$root\resources\icons\logo-windows.ico" `
-            /DOUT_FILE="$root\$env:INSTALLER_NAME" `
+            /DOUT_FILE="$installerPath" `
             "$root\crates\bongocat-packaging\installer\cnt-windows-x64.nsi"
-          Get-Item "$env:INSTALLER_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+          Get-Item "$installerPath" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Generate latest.json update manifest
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $hash = (Get-FileHash -Path "$env:INSTALLER_NAME" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerPath = "release-assets\$env:INSTALLER_NAME"
+          $manifestPath = Join-Path (Get-Location) "release-assets\latest.json"
+          $hash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $tag = "${{ github.ref_name }}"
           $repo = "${{ github.repository }}"
           $url = "https://github.com/$repo/releases/download/$tag/$env:INSTALLER_NAME"
@@ -174,33 +278,51 @@ jobs:
               }
             }
           } | ConvertTo-Json -Depth 5
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "latest.json"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host $manifest
 
-      - name: Upload Windows x64 portable artifact
-        if: steps.meta.outputs.should_build == 'true'
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows x64 build artifacts
+        uses: actions/upload-artifact@v7
         with:
           name: BongoCat-cnt-windows-x64
-          path: |
-            ${{ env.PORTABLE_ZIP_NAME }}
-            ${{ env.INSTALLER_NAME }}
+          path: release-assets/*
           retention-days: 14
           if-no-files-found: error
 
+  publish:
+    name: Publish GitHub Release
+    needs: [check, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows x64 build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: BongoCat-cnt-windows-x64
+          path: release-assets
+
       - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = "${{ github.ref_name }}"
-          gh release view "$tag" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" "latest.json" --clobber
-          } else {
-            gh release create "$tag" "$env:INSTALLER_NAME" "$env:PORTABLE_ZIP_NAME" "latest.json" `
-              --title "BongoCat-cnt $tag" `
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          INSTALLER="release-assets/BongoCat-cnt_${VER}_x64.exe"
+          PORTABLE_ZIP="release-assets/BongoCat-cnt_${VER}_windows-x64.zip"
+          MANIFEST="release-assets/latest.json"
+
+          test -s "$INSTALLER"
+          test -s "$PORTABLE_ZIP"
+          test -s "$MANIFEST"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" --clobber
+          else
+            gh release create "$TAG" "$INSTALLER" "$PORTABLE_ZIP" "$MANIFEST" \
+              --title "BongoCat-cnt $TAG" \
               --generate-notes
-          }
+          fi

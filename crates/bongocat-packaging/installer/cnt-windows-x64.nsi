@@ -8,7 +8,7 @@ Unicode True
   !define APP_NAME "BongoCat-cnt"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "2.4.2.1"
+  !define APP_VERSION "2.4.2.2"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "BongoCat-cnt"

@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.4.2.2 - 2026-12-30
+
+### ✨ UX & Animations
+
+- **Scrollable buddy list & HUD animations**: Mouse wheel now scrolls the online buddy list vertically instead of flipping tabs (switching stays on the top `Today | Buddies N` segmented control). Supports more than 3 online buddies with true rank badges and a right-side scrollbar. Added 180ms scale/fade open/close animation and a container size-morph + sliding tab indicator + in-place cross-fade transition between Today and Buddies, returning to 0-FPS idle once settled.
+- **Redesigned floating emoji tray**: Removed the redundant recipient name chip; shows a clean single row of pinned emojis with a right-side `▾` button that expands into a multi-row grid (up to 4 visible rows with vertical wheel scrolling and scrollbar). Includes 180ms open/close/expand animations and monitor work-area clamping.
+
+### 🐛 Bug Fixes
+
+- **Settings emoji library scroll & height jump**: Locked the emoji library scroll container to a fixed `280px` height and reset scroll to top on category changes so the page never jumps. Stopped scroll wheel events from bubbling to the outer settings page and added a vertical scrollbar.
+
+### 📚 Docs & CI Speedup
+
+- Rewrote `README`, `CHANGELOG`, and `FORK_ARCHITECTURE` for `iocol/BongoCat-cnt`.
+- Optimized `cnt-windows-ci.yml` with Thin LTO + 4 codegen units, parallel `check` and `build` jobs, Defender exclusions + automatic `lld-link`, and upgraded Actions to eliminate Node.js 20 deprecation warnings.
+
+## 2.4.2.1 - 2026-12-30
+
+> First `BongoCat-cnt` Windows release built on upstream `ayangweb/BongoCat v2.4.2` (pure Rust + GPUI): zero WebView2, zero UAC, and full compatibility with `%APPDATA%\com.ayangweb.BongoCat` user data.
+
+### ✨ Features
+
+- **In-app auto-update & silent upgrade**: Checks `iocol/BongoCat-cnt` Releases (while keeping the official plugin catalog), supports 3- and 4-part versions, proxy fallback, GitHub Releases API fallback, SHA-256 verification, and silent NSIS `/S /R` upgrade with automatic relaunch.
+- **Customizable pill & HUD scaling**: Added "Follow Pet Size" toggle and snapping slider + numeric input (`50%–180%`) in Stats & Calendar. Tunes ratio while following or unlocks a fixed size when disabled; switched default scaling to geometric mean for balanced square custom models.
+- **Full pure-Rust custom feature suite**: Real-time stats pill with `Today | Buddies N` tabs, hover highlights & hand cursor, 42-cell keycap calendar with backup/restore, Ed25519 WebSocket v2 buddy relay with instant persisted blocking, 3,333-emoji OpenMoji catalog, card-shuffle notifications, and rounded floating emoji tray with `×N` rhythm combos.
+
+### 🔄 Upstream Sync (`v2.4.2`)
+
+- Fixed imported keyboard models ignoring keys whose artwork belongs to the other hand.
+- Fixed the "Hold a modifier key to interact" recorder overflowing the settings window edge.
+- Clarified shortcut group and switch labels, plus macOS sleep/wake rendering recovery fixes.
+
+### ⚡ Performance & CI
+
+- DirectWrite grayscale HUD text, 0-FPS idle frame skipping, dirty-skip D3D11 redraws, dynamic timers, and working-set trimming.
+- Consolidated CI into `cnt-windows-ci.yml` (lightweight PR compliance checks, manual `fast-test`/`release` dispatch, and tag-triggered Releases with `latest.json`).
+
 ## 2.4.2 - 2026-12-29
 
 ### 🐛 Bug Fixes

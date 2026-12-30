@@ -13,7 +13,10 @@ use bongocat_cnt::{
     emoji_zh_name,
     hud::{format_number, format_offline_duration, format_time},
 };
-use gpui_kit::{Animation, AnimationExt, component::Sizable};
+use gpui_kit::{
+    Animation, AnimationExt, ScrollHandle,
+    component::{Sizable, scroll::ScrollableElement},
+};
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +81,7 @@ pub(crate) struct CntBuddyPageState {
     pub(crate) emoji_drag_over: Option<usize>,
     pub(crate) emoji_library_open: bool,
     pub(crate) emoji_library_category: EmojiCategory,
+    pub(crate) emoji_library_scroll: ScrollHandle,
     pub(crate) emoji_hovered_tip: Option<String>,
     pub(crate) rel_advanced_open: bool,
 }
@@ -1472,6 +1476,7 @@ pub(super) fn content(
     if library_open {
         let cat = emoji_catalog();
         let cat_entries = cat.by_category(library_cat);
+        let lib_scroll = view.cnt_buddy.emoji_library_scroll.clone();
         let mut cat_tabs = div().flex().flex_wrap().gap_1p5();
         for c in EmojiCategory::ALL {
             let active = c == library_cat;
@@ -1493,6 +1498,9 @@ pub(super) fn content(
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.cnt_buddy.emoji_library_category = c;
+                        view.cnt_buddy
+                            .emoji_library_scroll
+                            .set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     }))
                     .child(if is_zh { c.label_zh() } else { c.label_en() }),
@@ -1596,10 +1604,23 @@ pub(super) fn content(
             .child(cat_tabs)
             .child(
                 div()
-                    .id("cnt-lib-scroll")
-                    .max_h(px(280.0))
-                    .overflow_y_scroll()
-                    .child(lib_grid),
+                    .id("cnt-lib-scroll-guard")
+                    .relative()
+                    .w_full()
+                    .h(px(280.0))
+                    .on_scroll_wheel(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .id("cnt-lib-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&lib_scroll)
+                            .pr(px(12.0))
+                            .child(lib_grid),
+                    )
+                    .vertical_scrollbar(&lib_scroll),
             );
 
         if let Some(palette_input) = view.cnt_buddy.palette_emoji_input.clone() {

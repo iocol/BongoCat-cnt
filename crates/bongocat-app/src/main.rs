@@ -1037,10 +1037,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bongocat_platform::trim_process_working_set();
                     }
                     was_idle = is_idle;
-                    let fast_pump = cnt_pump_bridge.lock().ok().is_some_and(|bridge| {
-                        bridge.is_animating_reaction() || bridge.is_reaction_tray_open()
-                    });
-                    let delay = if fast_pump {
+                    #[cfg(target_os = "windows")]
+                    let tray_animating = reaction_tray
+                        .as_ref()
+                        .is_some_and(bongocat_platform::ReactionTrayWindow::is_animating);
+                    #[cfg(not(target_os = "windows"))]
+                    let tray_animating = false;
+                    let (hud_animating, tray_open) = cnt_pump_bridge
+                        .lock()
+                        .ok()
+                        .map_or((false, false), |bridge| {
+                            (bridge.is_animating_reaction(), bridge.is_reaction_tray_open())
+                        });
+                    let delay = if hud_animating || tray_animating {
+                        Duration::from_millis(16)
+                    } else if tray_open {
                         Duration::from_millis(33)
                     } else if is_idle {
                         Duration::from_millis(250)
@@ -1093,24 +1104,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         bongocat_platform::ReactionTrayWindow::new().ok();
                                 }
                                 if let Some(tray) = reaction_tray.as_mut() {
-                                    let tray_h = (40.5 * spec.scale).round().max(22.0) as u32;
+                                    let min_tray_w = (220.0 * spec.scale).round() as u32;
+                                    let tray_w = bounds.width.max(min_tray_w);
                                     let tray_x = bounds.x;
                                     let tray_y = bounds.y.saturating_add(bounds.height as i32);
                                     tray.show_at(
                                         tray_x,
                                         tray_y,
-                                        bounds.width,
-                                        tray_h,
+                                        tray_w,
                                         spec.scale,
                                         &spec.emojis,
                                         &spec.target_nickname,
                                     );
+                                    tray.tick_animation();
                                 }
                             } else if let Some(tray) = reaction_tray.as_mut() {
-                                tray.hide();
+                                tray.start_hide();
+                                tray.tick_animation();
                             }
                         } else if let Some(tray) = reaction_tray.as_mut() {
-                            tray.hide();
+                            tray.start_hide();
+                            tray.tick_animation();
                         }
                     }
                     #[cfg(not(target_os = "windows"))]

@@ -68,25 +68,32 @@ struct DetailsLayout {
     height: f32,
     visible_peers: usize,
     online_total: usize,
-    is_buddies: bool,
     peer_row_h: f32,
     peer_gap: f32,
 }
 
-fn compute_details_layout(
+#[derive(Clone, Copy, Debug)]
+struct MorphDetailsLayout {
+    current: DetailsLayout,
+    today: Option<DetailsLayout>,
+    buddies: Option<DetailsLayout>,
+    morph_t: f32,
+}
+
+fn compute_details_layout_for_page(
     scene: &CntHudScene<'_>,
     logical_w: f32,
     logical_h: f32,
     ui_s: f32,
+    is_buddies: bool,
 ) -> Option<DetailsLayout> {
-    if !scene.summary.display.visible || !scene.details_open {
+    if !scene.summary.display.visible || scene.details_anim <= 0.01 {
         return None;
     }
     let margin = (CORNER_MARGIN * ui_s).max(2.0);
     let gap = (3.0 * ui_s).max(2.0);
     let pill_h = PILL_HEIGHT_BASE * ui_s;
     let max_details_h = (logical_h - margin * 2.0 - pill_h - gap).max(0.0);
-    let is_buddies = scene.details_page % 2 == 1;
     let pad_x = 7.5 * ui_s;
     let pad_y = 5.0 * ui_s;
     let tab_bar_h = 14.5 * ui_s;
@@ -94,12 +101,12 @@ fn compute_details_layout(
     let header_h = tab_bar_h + tab_gap;
     let max_w = (logical_w - margin * 2.0).max(60.0 * ui_s);
     let online_all = scene.peers.iter().filter(|p| p.online).count();
-    let online_total = online_all.min(3);
+    let visible_cap = online_all.min(3);
 
     if is_buddies {
         let peer_row_h = 24.5 * ui_s;
         let peer_gap = 2.5 * ui_s;
-        if online_total == 0 {
+        if visible_cap == 0 {
             let empty_h = pad_y * 2.0 + header_h + 13.0 * ui_s;
             if empty_h > max_details_h {
                 return None;
@@ -115,14 +122,13 @@ fn compute_details_layout(
                 height: empty_h,
                 visible_peers: 0,
                 online_total: online_all,
-                is_buddies: true,
                 peer_row_h,
                 peer_gap,
             });
         }
         let fit = ((max_details_h - pad_y * 2.0 - header_h + peer_gap) / (peer_row_h + peer_gap))
             .floor()
-            .clamp(0.0, online_total as f32) as usize;
+            .clamp(0.0, visible_cap as f32) as usize;
         if fit == 0 {
             return None;
         }
@@ -139,7 +145,6 @@ fn compute_details_layout(
             height,
             visible_peers: fit,
             online_total: online_all,
-            is_buddies: true,
             peer_row_h,
             peer_gap,
         })
@@ -168,11 +173,54 @@ fn compute_details_layout(
             height,
             visible_peers: 0,
             online_total: online_all,
-            is_buddies: false,
             peer_row_h: row_h,
             peer_gap: section_gap,
         })
     }
+}
+
+fn compute_morph_details_layout(
+    scene: &CntHudScene<'_>,
+    logical_w: f32,
+    logical_h: f32,
+    ui_s: f32,
+) -> Option<MorphDetailsLayout> {
+    let today = compute_details_layout_for_page(scene, logical_w, logical_h, ui_s, false);
+    let buddies = compute_details_layout_for_page(scene, logical_w, logical_h, ui_s, true);
+    let morph_t = scene.details_page_anim.clamp(0.0, 1.0);
+    let current = match (today, buddies) {
+        (Some(t), Some(b)) => DetailsLayout {
+            margin: t.margin,
+            gap: t.gap,
+            pad_x: t.pad_x + (b.pad_x - t.pad_x) * morph_t,
+            pad_y: t.pad_y,
+            tab_bar_h: t.tab_bar_h,
+            tab_gap: t.tab_gap,
+            width: t.width + (b.width - t.width) * morph_t,
+            height: t.height + (b.height - t.height) * morph_t,
+            visible_peers: b.visible_peers,
+            online_total: b.online_total,
+            peer_row_h: if scene.details_page % 2 == 1 {
+                b.peer_row_h
+            } else {
+                t.peer_row_h
+            },
+            peer_gap: if scene.details_page % 2 == 1 {
+                b.peer_gap
+            } else {
+                t.peer_gap
+            },
+        },
+        (Some(t), None) => t,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(MorphDetailsLayout {
+        current,
+        today,
+        buddies,
+        morph_t,
+    })
 }
 
 pub(crate) struct CntHudBubble<'a> {
@@ -206,6 +254,9 @@ pub(crate) struct CntHudScene<'a> {
     pub(crate) is_gamepad: bool,
     pub(crate) details_open: bool,
     pub(crate) details_page: u8,
+    pub(crate) details_page_anim: f32,
+    pub(crate) buddy_scroll_offset: usize,
+    pub(crate) details_anim: f32,
     pub(crate) emoji_bar_peer: Option<&'a str>,
     pub(crate) hovered_target: Option<&'a str>,
     pub(crate) bubble: Option<CntHudBubble<'a>>,
@@ -240,10 +291,11 @@ pub(crate) fn render_cnt_hud(
     let online_count = scene.peers.iter().filter(|p| p.online).count();
 
     if show_pill || scene.bubble.is_some() {
-        let details_layout = compute_details_layout(scene, logical_w, logical_h, ui_s);
+        let details_layout = compute_morph_details_layout(scene, logical_w, logical_h, ui_s);
+        let details_anim = scene.details_anim.clamp(0.0, 1.0);
         let bottom_offset = details_layout
             .as_ref()
-            .map_or(0.0, |layout| layout.height + layout.gap);
+            .map_or(0.0, |morph| (morph.current.height + morph.current.gap) * details_anim);
         let pill_hovered = scene.hovered_target == Some("pill_toggle");
         let (pill_parts, pill_rect) = render_pill_deck(
             font,
@@ -846,6 +898,407 @@ fn render_pill(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_buddies_body(
+    font: &HudFont,
+    scale: f32,
+    ui_s: f32,
+    draw_scale: f32,
+    plugin_id: &str,
+    scene: &CntHudScene<'_>,
+    layout: DetailsLayout,
+    panel_x: f32,
+    panel_y: f32,
+    body_top_log: f32,
+    emit_targets: bool,
+) -> (MiniCanvas, Vec<HudTarget>) {
+    let total_w = layout.width;
+    let body_h_log = (layout.height - body_top_log - layout.pad_y).max(1.0);
+    let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
+    let bmp_h = (body_h_log * scale).ceil().max(1.0) as u32;
+    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+    let mut targets = Vec::new();
+
+    let mut online: Vec<&PeerInfo> = scene.peers.iter().filter(|p| p.online).collect();
+    online.sort_by(|a, b| {
+        (b.today.key_presses + b.today.mouse_clicks)
+            .cmp(&(a.today.key_presses + a.today.mouse_clicks))
+            .then_with(|| a.client_id.cmp(&b.client_id))
+    });
+
+    let total_online = online.len();
+    let has_scroll = total_online > layout.visible_peers && layout.visible_peers > 0;
+    let max_scroll = total_online.saturating_sub(layout.visible_peers);
+    let start = scene.buddy_scroll_offset.min(max_scroll);
+    let visible_peers = if layout.visible_peers > 0 {
+        &online[start..(start + layout.visible_peers).min(total_online)]
+    } else {
+        &[]
+    };
+
+    if visible_peers.is_empty() {
+        let cy = (6.5 * ui_s) * scale;
+        canvas.draw_text_centered(
+            font,
+            "暂无好友数据",
+            layout.pad_x * scale,
+            cy,
+            DETAIL_FONT_SIZE * draw_scale,
+            [1.0, 1.0, 1.0, 0.72],
+        );
+        return (canvas, targets);
+    }
+
+    let medal_colors: [[f32; 4]; 3] = [
+        [0.96, 0.72, 0.19, 0.98], // gold
+        [0.75, 0.78, 0.83, 0.98], // silver
+        [0.80, 0.50, 0.29, 0.98], // bronze
+    ];
+    let other_rank_color = [0.38, 0.42, 0.50, 0.92];
+    let amber_name = [1.0, 0.65, 0.31, 0.96];
+    let hover_name = [1.0, 0.90, 0.56, 1.0];
+    let active_name = [1.0, 0.94, 0.66, 1.0];
+    let white_text = [1.0, 1.0, 1.0, 0.92];
+    let muted_icon = [1.0, 1.0, 1.0, 0.80];
+    let scrollbar_reserve = if has_scroll { 5.0 * ui_s } else { 0.0 };
+    let right_edge_log = total_w - layout.pad_x - scrollbar_reserve;
+
+    for (idx, peer) in visible_peers.iter().enumerate() {
+        let rank_num = start + idx + 1;
+        let row_top = idx as f32 * (layout.peer_row_h + layout.peer_gap);
+        let target_id = format!("peer_select:{}", peer.client_id);
+        let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
+        let is_hovered = scene.hovered_target == Some(target_id.as_str());
+        let row_pad_x = (layout.pad_x - 3.5 * ui_s).max(2.0);
+        let row_w = (total_w - row_pad_x * 2.0 - scrollbar_reserve).max(24.0 * ui_s);
+        let hi_rect = HudRect::new(
+            row_pad_x * scale,
+            (row_top - 1.0 * ui_s).max(0.0) * scale,
+            row_w * scale,
+            (layout.peer_row_h + 1.5 * ui_s) * scale,
+        );
+        if is_selected {
+            canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 0.78, 0.25, 0.24]);
+            canvas.stroke_rounded_rect(
+                hi_rect,
+                5.0 * draw_scale,
+                [1.0, 0.84, 0.32, 0.94],
+                (1.2 * draw_scale).max(1.0),
+            );
+            let accent_w = (2.8 * draw_scale).max(2.0);
+            canvas.fill_rounded_rect(
+                HudRect::new(
+                    hi_rect.x + (1.0 * draw_scale),
+                    hi_rect.y + 3.0 * draw_scale,
+                    accent_w,
+                    (hi_rect.height - 6.0 * draw_scale).max(2.0),
+                ),
+                accent_w * 0.5,
+                [1.0, 0.84, 0.30, 1.0],
+            );
+        } else if is_hovered {
+            canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 1.0, 1.0, 0.16]);
+            canvas.stroke_rounded_rect(
+                hi_rect,
+                5.0 * draw_scale,
+                [1.0, 0.88, 0.52, 0.82],
+                (1.1 * draw_scale).max(1.0),
+            );
+            let accent_w = (2.4 * draw_scale).max(2.0);
+            canvas.fill_rounded_rect(
+                HudRect::new(
+                    hi_rect.x + (1.0 * draw_scale),
+                    hi_rect.y + 3.5 * draw_scale,
+                    accent_w,
+                    (hi_rect.height - 7.0 * draw_scale).max(2.0),
+                ),
+                accent_w * 0.5,
+                [1.0, 0.86, 0.45, 0.92],
+            );
+        }
+
+        // Line 1: Medal/rank badge + amber nickname + clock icon + active time
+        let line1_y = (row_top + 6.5 * ui_s) * scale;
+        let medal_cx = (layout.pad_x + 5.0 * ui_s) * scale;
+        let (badge_fill, badge_text_color) = if rank_num <= 3 {
+            (medal_colors[rank_num - 1], [0.14, 0.12, 0.08, 0.98])
+        } else {
+            (other_rank_color, [1.0, 1.0, 1.0, 0.96])
+        };
+        canvas.fill_circle(medal_cx, line1_y, (4.8 * draw_scale).max(2.4), badge_fill);
+        let rank = format!("{rank_num}");
+        let rank_px = 7.0 * draw_scale;
+        let rw = font.measure_text(&rank, rank_px);
+        canvas.draw_text_centered(
+            font,
+            &rank,
+            medal_cx - rw * 0.5,
+            line1_y,
+            rank_px,
+            badge_text_color,
+        );
+
+        let name = truncate_chars(&peer.nickname, 6);
+        let name_px = 9.8 * draw_scale;
+        let name_x_log = layout.pad_x + 12.5 * ui_s;
+        canvas.draw_text_centered(
+            font,
+            &name,
+            name_x_log * scale,
+            line1_y,
+            name_px,
+            if is_selected {
+                active_name
+            } else if is_hovered {
+                hover_name
+            } else {
+                amber_name
+            },
+        );
+
+        let time_text = format_time(peer.today.active_sec);
+        let time_px = 8.8 * draw_scale;
+        let tw_log = font.measure_text(&time_text, time_px) / scale;
+        let time_x_log = right_edge_log - tw_log;
+        let clock_x_log = time_x_log - 10.0 * ui_s;
+        canvas.draw_text_centered(
+            font,
+            &time_text,
+            time_x_log * scale,
+            line1_y,
+            time_px,
+            white_text,
+        );
+        canvas.draw_clock_icon(clock_x_log * scale, line1_y, draw_scale * 0.92, muted_icon);
+
+        // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks (+ "发" / "表情" hint)
+        let line2_y = (row_top + 18.0 * ui_s) * scale;
+        let mut pen_x = layout.pad_x + 1.0 * ui_s;
+        canvas.draw_keyboard_icon(pen_x * scale, line2_y, draw_scale * 0.86, muted_icon);
+        pen_x += 12.0 * ui_s;
+        let stat_px = 9.0 * draw_scale;
+        let k_text = format_number(peer.today.key_presses);
+        canvas.draw_text_centered(font, &k_text, pen_x * scale, line2_y, stat_px, white_text);
+        pen_x += font.measure_text(&k_text, stat_px) / scale + 7.5 * ui_s;
+        canvas.draw_mouse_icon(pen_x * scale, line2_y, draw_scale * 0.82, muted_icon);
+        pen_x += 8.4 * ui_s;
+        let m_text = format_number(peer.today.mouse_clicks);
+        canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, stat_px, white_text);
+
+        if is_selected {
+            let badge_w = 13.5 * draw_scale;
+            let badge_h = 10.0 * draw_scale;
+            let bx = right_edge_log * scale - badge_w;
+            let by = line2_y - badge_h * 0.5;
+            canvas.fill_rounded_rect(
+                HudRect::new(bx, by, badge_w, badge_h),
+                3.5 * draw_scale,
+                [1.0, 0.78, 0.24, 0.96],
+            );
+            let f_px = 7.4 * draw_scale;
+            let bw = font.measure_text("发", f_px);
+            canvas.draw_text_centered(
+                font,
+                "发",
+                bx + (badge_w - bw) * 0.5,
+                line2_y,
+                f_px,
+                [0.12, 0.10, 0.06, 0.98],
+            );
+        } else if is_hovered {
+            let badge_w = 21.0 * draw_scale;
+            let badge_h = 10.0 * draw_scale;
+            let bx = right_edge_log * scale - badge_w;
+            let by = line2_y - badge_h * 0.5;
+            canvas.fill_rounded_rect(
+                HudRect::new(bx, by, badge_w, badge_h),
+                3.5 * draw_scale,
+                [1.0, 1.0, 1.0, 0.20],
+            );
+            let f_px = 7.0 * draw_scale;
+            let bw = font.measure_text("表情", f_px);
+            canvas.draw_text_centered(
+                font,
+                "表情",
+                bx + (badge_w - bw) * 0.5,
+                line2_y,
+                f_px,
+                [1.0, 0.96, 0.84, 0.98],
+            );
+        }
+
+        if emit_targets {
+            targets.push(HudTarget {
+                plugin: plugin_id.to_owned(),
+                id: target_id,
+                rect: HudRect::new(
+                    (panel_x + row_pad_x) * scale,
+                    (panel_y + body_top_log + row_top) * scale,
+                    row_w * scale,
+                    layout.peer_row_h * scale,
+                ),
+            });
+        }
+    }
+
+    if has_scroll {
+        let track_w = (2.6 * draw_scale).max(2.0);
+        let track_x = (total_w - 4.0 * ui_s) * scale - track_w * 0.5;
+        let track_h = (layout.visible_peers as f32 * layout.peer_row_h
+            + layout.visible_peers.saturating_sub(1) as f32 * layout.peer_gap)
+            * scale;
+        canvas.fill_rounded_rect(
+            HudRect::new(track_x, 0.0, track_w, track_h),
+            track_w * 0.5,
+            [1.0, 1.0, 1.0, 0.14],
+        );
+        let thumb_h = (track_h * (layout.visible_peers as f32 / total_online as f32))
+            .max(10.0 * draw_scale)
+            .min(track_h);
+        let progress = if max_scroll > 0 {
+            start as f32 / max_scroll as f32
+        } else {
+            0.0
+        };
+        let thumb_y = (track_h - thumb_h) * progress;
+        canvas.fill_rounded_rect(
+            HudRect::new(track_x, thumb_y, track_w, thumb_h),
+            track_w * 0.5,
+            [1.0, 1.0, 1.0, 0.65],
+        );
+    }
+
+    (canvas, targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_today_body(
+    font: &HudFont,
+    scale: f32,
+    ui_s: f32,
+    draw_scale: f32,
+    scene: &CntHudScene<'_>,
+    layout: DetailsLayout,
+    body_top_log: f32,
+) -> MiniCanvas {
+    let total_w = layout.width;
+    let body_h_log = (layout.height - body_top_log - layout.pad_y).max(1.0);
+    let bmp_w = (total_w * scale).ceil().max(1.0) as u32;
+    let bmp_h = (body_h_log * scale).ceil().max(1.0) as u32;
+    let mut canvas = MiniCanvas::new(bmp_w, bmp_h);
+
+    let title_px = 9.5 * draw_scale;
+    let row_px = 9.0 * draw_scale;
+    let title_color = [1.0, 1.0, 1.0, 0.56];
+    let label_color = [1.0, 1.0, 1.0, 0.72];
+    let value_color = [1.0, 1.0, 1.0, 0.94];
+    let title_h = 12.0 * ui_s;
+    let row_h = 11.5 * ui_s;
+    let section_gap = 3.0 * ui_s;
+    let mut cy_log = 0.0;
+
+    if scene.is_gamepad {
+        canvas.draw_gamepad_icon(
+            layout.pad_x * scale,
+            (cy_log + title_h * 0.5) * scale,
+            draw_scale * 0.82,
+            title_color,
+        );
+        canvas.draw_text_centered(
+            font,
+            "今日手柄",
+            (layout.pad_x + 12.5 * ui_s) * scale,
+            (cy_log + title_h * 0.5) * scale,
+            title_px,
+            title_color,
+        );
+        cy_log += title_h;
+        for (label, value) in [
+            ("按键", format_number(scene.summary.today_gamepad_presses)),
+            ("摇杆", format_time(scene.summary.today_gamepad_stick_seconds)),
+        ] {
+            let mid = (cy_log + row_h * 0.5) * scale;
+            canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+            let vw = font.measure_text(&value, row_px);
+            canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+            cy_log += row_h;
+        }
+        cy_log += section_gap;
+        canvas.draw_text_centered(
+            font,
+            "上次记录",
+            layout.pad_x * scale,
+            (cy_log + title_h * 0.5) * scale,
+            title_px,
+            title_color,
+        );
+        cy_log += title_h;
+        let mid = (cy_log + row_h * 0.5) * scale;
+        canvas.draw_text_centered(font, "按键", (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+        let value = format_number(scene.summary.last_gamepad_presses);
+        let vw = font.measure_text(&value, row_px);
+        canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+    } else {
+        canvas.draw_clock_icon(
+            layout.pad_x * scale,
+            (cy_log + title_h * 0.5) * scale,
+            draw_scale * 0.88,
+            title_color,
+        );
+        canvas.draw_text_centered(
+            font,
+            "今日活跃",
+            (layout.pad_x + 10.5 * ui_s) * scale,
+            (cy_log + title_h * 0.5) * scale,
+            title_px,
+            title_color,
+        );
+        cy_log += title_h;
+        let active_val = format_time(scene.summary.today_active_seconds);
+        canvas.draw_text_centered(
+            font,
+            &active_val,
+            (layout.pad_x + 4.0 * ui_s) * scale,
+            (cy_log + row_h * 0.5) * scale,
+            title_px,
+            value_color,
+        );
+        cy_log += row_h + section_gap;
+
+        canvas.draw_text_centered(
+            font,
+            "上次记录",
+            layout.pad_x * scale,
+            (cy_log + title_h * 0.5) * scale,
+            title_px,
+            title_color,
+        );
+        cy_log += title_h;
+        for (label, value) in [
+            ("按键", format_number(scene.summary.last_key_presses)),
+            ("点击", format_number(scene.summary.last_mouse_clicks)),
+        ] {
+            let mid = (cy_log + row_h * 0.5) * scale;
+            canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
+            let vw = font.measure_text(&value, row_px);
+            canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+            cy_log += row_h;
+        }
+    }
+
+    canvas
+}
+
+fn lerp_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_details(
     font: &HudFont,
     viewport: HudViewport,
@@ -855,8 +1308,10 @@ fn render_details(
     logical_w: f32,
     logical_h: f32,
     ui_s: f32,
-    layout: DetailsLayout,
+    morph: MorphDetailsLayout,
 ) -> Option<RenderedPart> {
+    let layout = morph.current;
+    let morph_t = morph.morph_t;
     let scale = viewport.scale;
     let draw_scale = scale * ui_s;
     let total_w = layout.width;
@@ -895,7 +1350,7 @@ fn render_details(
         rect: full_device_rect,
     }];
 
-    // Compact segmented top tab bar (`今日 | 好友 N`) so switching pages never fights row clicks.
+    // Compact segmented top tab bar (`今日 | 好友 N`) with smooth sliding active thumb.
     let inner_w = (total_w - layout.pad_x * 2.0).max(24.0 * ui_s);
     let track_rect = HudRect::new(
         layout.pad_x * scale,
@@ -912,26 +1367,14 @@ fn render_details(
         "好友".to_owned()
     };
     let tab_font_px = 8.8 * draw_scale;
-    for (idx, (tab_id, label, active)) in [
-        ("tab_today", "今日".to_owned(), !layout.is_buddies),
-        ("tab_buddies", buddies_label, layout.is_buddies),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tx = layout.pad_x + 1.0 * ui_s + idx as f32 * tab_w;
-        let ty = layout.pad_y + 1.0 * ui_s;
-        let hovered = scene.hovered_target == Some(tab_id);
-        let tr = HudRect::new(tx * scale, ty * scale, tab_w * scale, tab_h * scale);
-        if active {
-            canvas.fill_rounded_rect(tr, 3.8 * draw_scale, [1.0, 1.0, 1.0, 0.22]);
-            canvas.stroke_rounded_rect(
-                tr,
-                3.8 * draw_scale,
-                [1.0, 1.0, 1.0, 0.30],
-                (0.8 * draw_scale).max(1.0),
-            );
-        } else if hovered {
+
+    // Hover glow behind inactive tabs.
+    for (idx, tab_id) in ["tab_today", "tab_buddies"].into_iter().enumerate() {
+        let active_weight = if idx == 0 { 1.0 - morph_t } else { morph_t };
+        if active_weight < 0.7 && scene.hovered_target == Some(tab_id) {
+            let tx = layout.pad_x + 1.0 * ui_s + idx as f32 * tab_w;
+            let ty = layout.pad_y + 1.0 * ui_s;
+            let tr = HudRect::new(tx * scale, ty * scale, tab_w * scale, tab_h * scale);
             canvas.fill_rounded_rect(tr, 3.8 * draw_scale, [1.0, 0.88, 0.56, 0.24]);
             canvas.stroke_rounded_rect(
                 tr,
@@ -940,13 +1383,43 @@ fn render_details(
                 (0.9 * draw_scale).max(1.0),
             );
         }
-        let text_color = if active {
-            [1.0, 1.0, 1.0, 0.98]
-        } else if hovered {
+    }
+
+    // Sliding active indicator thumb.
+    let active_tx = layout.pad_x + 1.0 * ui_s + morph_t * tab_w;
+    let active_ty = layout.pad_y + 1.0 * ui_s;
+    let active_tr = HudRect::new(
+        active_tx * scale,
+        active_ty * scale,
+        tab_w * scale,
+        tab_h * scale,
+    );
+    canvas.fill_rounded_rect(active_tr, 3.8 * draw_scale, [1.0, 1.0, 1.0, 0.22]);
+    canvas.stroke_rounded_rect(
+        active_tr,
+        3.8 * draw_scale,
+        [1.0, 1.0, 1.0, 0.30],
+        (0.8 * draw_scale).max(1.0),
+    );
+
+    // Tab labels + hit targets.
+    for (idx, (tab_id, label, active_weight)) in [
+        ("tab_today", "今日".to_owned(), 1.0 - morph_t),
+        ("tab_buddies", buddies_label, morph_t),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx = layout.pad_x + 1.0 * ui_s + idx as f32 * tab_w;
+        let ty = layout.pad_y + 1.0 * ui_s;
+        let hovered = scene.hovered_target == Some(tab_id);
+        let tr = HudRect::new(tx * scale, ty * scale, tab_w * scale, tab_h * scale);
+        let base_color = if hovered && active_weight < 0.7 {
             [1.0, 0.96, 0.84, 0.98]
         } else {
             [1.0, 1.0, 1.0, 0.58]
         };
+        let text_color = lerp_color(base_color, [1.0, 1.0, 1.0, 0.98], active_weight);
         let lw = font.measure_text(&label, tab_font_px);
         canvas.draw_text_centered(
             font,
@@ -964,316 +1437,175 @@ fn render_details(
     }
 
     let body_top = layout.pad_y + layout.tab_bar_h + layout.tab_gap;
+    let clip_top = (body_top * scale).floor().max(0.0) as i64;
+    let clip_bottom = ((total_h - layout.pad_y) * scale).ceil().min(bmp_h as f32) as i64;
+    let clip_left = 0i64;
+    let clip_right = i64::from(bmp_w);
 
-    if layout.is_buddies {
-        let mut online: Vec<&PeerInfo> = scene.peers.iter().filter(|p| p.online).collect();
-        online.sort_by(|a, b| {
-            (b.today.key_presses + b.today.mouse_clicks)
-                .cmp(&(a.today.key_presses + a.today.mouse_clicks))
-        });
-        online.truncate(layout.visible_peers);
-
-        if online.is_empty() {
-            let cy = (body_top + 6.5 * ui_s) * scale;
-            canvas.draw_text_centered(
-                font,
-                "暂无好友数据",
-                layout.pad_x * scale,
-                cy,
-                DETAIL_FONT_SIZE * draw_scale,
-                [1.0, 1.0, 1.0, 0.72],
+    // Steady state: direct pixel-sharp blit with zero resampling.
+    if morph_t <= 0.001 {
+        if let Some(today_layout) = morph.today {
+            let body = render_today_body(font, scale, ui_s, draw_scale, scene, today_layout, body_top);
+            canvas.blit_premul_alpha_clipped(
+                0,
+                (body_top * scale).round() as i64,
+                body.width,
+                body.height,
+                &body.pixels,
+                1.0,
+                clip_left,
+                clip_right,
+                clip_top,
+                clip_bottom,
             );
-        } else {
-            let medal_colors: [[f32; 4]; 3] = [
-                [0.96, 0.72, 0.19, 0.98], // gold
-                [0.75, 0.78, 0.83, 0.98], // silver
-                [0.80, 0.50, 0.29, 0.98], // bronze
-            ];
-            let amber_name = [1.0, 0.65, 0.31, 0.96];
-            let hover_name = [1.0, 0.90, 0.56, 1.0];
-            let active_name = [1.0, 0.94, 0.66, 1.0];
-            let white_text = [1.0, 1.0, 1.0, 0.92];
-            let muted_icon = [1.0, 1.0, 1.0, 0.80];
-
-            for (idx, peer) in online.iter().enumerate() {
-                let row_top = body_top + idx as f32 * (layout.peer_row_h + layout.peer_gap);
-                let target_id = format!("peer_select:{}", peer.client_id);
-                let is_selected = scene.emoji_bar_peer == Some(peer.client_id.as_str());
-                let is_hovered = scene.hovered_target == Some(target_id.as_str());
-                let row_pad_x = (layout.pad_x - 3.5 * ui_s).max(2.0);
-                let row_w = (total_w - row_pad_x * 2.0).max(24.0 * ui_s);
-                let hi_rect = HudRect::new(
-                    row_pad_x * scale,
-                    (row_top - 1.0 * ui_s).max(1.0) * scale,
-                    row_w * scale,
-                    (layout.peer_row_h + 1.5 * ui_s) * scale,
-                );
-                if is_selected {
-                    canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 0.78, 0.25, 0.24]);
-                    canvas.stroke_rounded_rect(
-                        hi_rect,
-                        5.0 * draw_scale,
-                        [1.0, 0.84, 0.32, 0.94],
-                        (1.2 * draw_scale).max(1.0),
-                    );
-                    let accent_w = (2.8 * draw_scale).max(2.0);
-                    canvas.fill_rounded_rect(
-                        HudRect::new(
-                            hi_rect.x + (1.0 * draw_scale),
-                            hi_rect.y + 3.0 * draw_scale,
-                            accent_w,
-                            (hi_rect.height - 6.0 * draw_scale).max(2.0),
-                        ),
-                        accent_w * 0.5,
-                        [1.0, 0.84, 0.30, 1.0],
-                    );
-                } else if is_hovered {
-                    canvas.fill_rounded_rect(hi_rect, 5.0 * draw_scale, [1.0, 1.0, 1.0, 0.16]);
-                    canvas.stroke_rounded_rect(
-                        hi_rect,
-                        5.0 * draw_scale,
-                        [1.0, 0.88, 0.52, 0.82],
-                        (1.1 * draw_scale).max(1.0),
-                    );
-                    let accent_w = (2.4 * draw_scale).max(2.0);
-                    canvas.fill_rounded_rect(
-                        HudRect::new(
-                            hi_rect.x + (1.0 * draw_scale),
-                            hi_rect.y + 3.5 * draw_scale,
-                            accent_w,
-                            (hi_rect.height - 7.0 * draw_scale).max(2.0),
-                        ),
-                        accent_w * 0.5,
-                        [1.0, 0.86, 0.45, 0.92],
-                    );
-                }
-
-                // Line 1: Medal badge + amber nickname + clock icon + active time
-                let line1_y = (row_top + 6.5 * ui_s) * scale;
-                let medal_cx = (layout.pad_x + 5.0 * ui_s) * scale;
-                canvas.fill_circle(medal_cx, line1_y, (4.8 * draw_scale).max(2.4), medal_colors[idx.min(2)]);
-                let rank = format!("{}", idx + 1);
-                let rank_px = 7.0 * draw_scale;
-                let rw = font.measure_text(&rank, rank_px);
-                canvas.draw_text_centered(
-                    font,
-                    &rank,
-                    medal_cx - rw * 0.5,
-                    line1_y,
-                    rank_px,
-                    [0.14, 0.12, 0.08, 0.98],
-                );
-
-                let name = truncate_chars(&peer.nickname, 6);
-                let name_px = 9.8 * draw_scale;
-                let name_x_log = layout.pad_x + 12.5 * ui_s;
-                canvas.draw_text_centered(
-                    font,
-                    &name,
-                    name_x_log * scale,
-                    line1_y,
-                    name_px,
-                    if is_selected {
-                        active_name
-                    } else if is_hovered {
-                        hover_name
-                    } else {
-                        amber_name
-                    },
-                );
-
-                let time_text = format_time(peer.today.active_sec);
-                let time_px = 8.8 * draw_scale;
-                let tw_log = font.measure_text(&time_text, time_px) / scale;
-                let time_x_log = total_w - layout.pad_x - tw_log;
-                let clock_x_log = time_x_log - 10.0 * ui_s;
-                canvas.draw_text_centered(
-                    font,
-                    &time_text,
-                    time_x_log * scale,
-                    line1_y,
-                    time_px,
-                    white_text,
-                );
-                canvas.draw_clock_icon(clock_x_log * scale, line1_y, draw_scale * 0.92, muted_icon);
-
-                // Line 2: Mini keyboard icon + keys + mini mouse icon + clicks (+ "发" / "表情" hint)
-                let line2_y = (row_top + 18.0 * ui_s) * scale;
-                let mut pen_x = layout.pad_x + 1.0 * ui_s;
-                canvas.draw_keyboard_icon(pen_x * scale, line2_y, draw_scale * 0.86, muted_icon);
-                pen_x += 12.0 * ui_s;
-                let stat_px = 9.0 * draw_scale;
-                let k_text = format_number(peer.today.key_presses);
-                canvas.draw_text_centered(font, &k_text, pen_x * scale, line2_y, stat_px, white_text);
-                pen_x += font.measure_text(&k_text, stat_px) / scale + 7.5 * ui_s;
-                canvas.draw_mouse_icon(pen_x * scale, line2_y, draw_scale * 0.82, muted_icon);
-                pen_x += 8.4 * ui_s;
-                let m_text = format_number(peer.today.mouse_clicks);
-                canvas.draw_text_centered(font, &m_text, pen_x * scale, line2_y, stat_px, white_text);
-
-                if is_selected {
-                    let badge_w = 13.5 * draw_scale;
-                    let badge_h = 10.0 * draw_scale;
-                    let bx = (total_w - layout.pad_x) * scale - badge_w;
-                    let by = line2_y - badge_h * 0.5;
-                    canvas.fill_rounded_rect(
-                        HudRect::new(bx, by, badge_w, badge_h),
-                        3.5 * draw_scale,
-                        [1.0, 0.78, 0.24, 0.96],
-                    );
-                    let f_px = 7.4 * draw_scale;
-                    let bw = font.measure_text("发", f_px);
-                    canvas.draw_text_centered(
-                        font,
-                        "发",
-                        bx + (badge_w - bw) * 0.5,
-                        line2_y,
-                        f_px,
-                        [0.12, 0.10, 0.06, 0.98],
-                    );
-                } else if is_hovered {
-                    let badge_w = 21.0 * draw_scale;
-                    let badge_h = 10.0 * draw_scale;
-                    let bx = (total_w - layout.pad_x) * scale - badge_w;
-                    let by = line2_y - badge_h * 0.5;
-                    canvas.fill_rounded_rect(
-                        HudRect::new(bx, by, badge_w, badge_h),
-                        3.5 * draw_scale,
-                        [1.0, 1.0, 1.0, 0.20],
-                    );
-                    let f_px = 7.0 * draw_scale;
-                    let bw = font.measure_text("表情", f_px);
-                    canvas.draw_text_centered(
-                        font,
-                        "表情",
-                        bx + (badge_w - bw) * 0.5,
-                        line2_y,
-                        f_px,
-                        [1.0, 0.96, 0.84, 0.98],
-                    );
-                }
-
-                // Whole-row clickable hitbox so clicking anywhere on the buddy selects/toggles them.
-                targets.push(HudTarget {
-                    plugin: plugin_id.to_owned(),
-                    id: target_id,
-                    rect: HudRect::new(
-                        (x + row_pad_x) * scale,
-                        (y + row_top) * scale,
-                        row_w * scale,
-                        layout.peer_row_h * scale,
-                    ),
-                });
-            }
+        }
+    } else if morph_t >= 0.999 {
+        if let Some(buddies_layout) = morph.buddies {
+            let (body, body_targets) = render_buddies_body(
+                font,
+                scale,
+                ui_s,
+                draw_scale,
+                plugin_id,
+                scene,
+                buddies_layout,
+                x,
+                y,
+                body_top,
+                true,
+            );
+            canvas.blit_premul_alpha_clipped(
+                0,
+                (body_top * scale).round() as i64,
+                body.width,
+                body.height,
+                &body.pixels,
+                1.0,
+                clip_left,
+                clip_right,
+                clip_top,
+                clip_bottom,
+            );
+            targets.extend(body_targets);
         }
     } else {
-        // Exact v1.1.5 Page 0 `.stats-detail`: Today Active / Gamepad + Last Record.
-        let title_px = 9.5 * draw_scale;
-        let row_px = 9.0 * draw_scale;
-        let title_color = [1.0, 1.0, 1.0, 0.56];
-        let label_color = [1.0, 1.0, 1.0, 0.72];
-        let value_color = [1.0, 1.0, 1.0, 0.94];
-        let title_h = 12.0 * ui_s;
-        let row_h = 11.5 * ui_s;
-        let section_gap = 3.0 * ui_s;
-        let mut cy_log = body_top;
-
-        if scene.is_gamepad {
-            canvas.draw_gamepad_icon(
-                layout.pad_x * scale,
-                (cy_log + title_h * 0.5) * scale,
-                draw_scale * 0.82,
-                title_color,
-            );
-            canvas.draw_text_centered(
-                font,
-                "今日手柄",
-                (layout.pad_x + 12.5 * ui_s) * scale,
-                (cy_log + title_h * 0.5) * scale,
-                title_px,
-                title_color,
-            );
-            cy_log += title_h;
-            for (label, value) in [
-                ("按键", format_number(scene.summary.today_gamepad_presses)),
-                ("摇杆", format_time(scene.summary.today_gamepad_stick_seconds)),
-            ] {
-                let mid = (cy_log + row_h * 0.5) * scale;
-                canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
-                let vw = font.measure_text(&value, row_px);
-                canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
-                cy_log += row_h;
-            }
-            cy_log += section_gap;
-            canvas.draw_text_centered(
-                font,
-                "上次记录",
-                layout.pad_x * scale,
-                (cy_log + title_h * 0.5) * scale,
-                title_px,
-                title_color,
-            );
-            cy_log += title_h;
-            let mid = (cy_log + row_h * 0.5) * scale;
-            canvas.draw_text_centered(font, "按键", (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
-            let value = format_number(scene.summary.last_gamepad_presses);
-            let vw = font.measure_text(&value, row_px);
-            canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
+        // Cross-fade + subtle breathing scale in place (no horizontal slide).
+        let going_to_buddies = scene.details_page % 2 == 1;
+        let p = if going_to_buddies {
+            morph_t
         } else {
-            canvas.draw_clock_icon(
-                layout.pad_x * scale,
-                (cy_log + title_h * 0.5) * scale,
-                draw_scale * 0.88,
-                title_color,
-            );
-            canvas.draw_text_centered(
-                font,
-                "今日活跃",
-                (layout.pad_x + 10.5 * ui_s) * scale,
-                (cy_log + title_h * 0.5) * scale,
-                title_px,
-                title_color,
-            );
-            cy_log += title_h;
-            let active_val = format_time(scene.summary.today_active_seconds);
-            canvas.draw_text_centered(
-                font,
-                &active_val,
-                (layout.pad_x + 4.0 * ui_s) * scale,
-                (cy_log + row_h * 0.5) * scale,
-                title_px,
-                value_color,
-            );
-            cy_log += row_h + section_gap;
+            1.0 - morph_t
+        };
+        let old_alpha = (1.0 - p * 2.1).clamp(0.0, 1.0);
+        let new_alpha = ((p - 0.25) / 0.75).clamp(0.0, 1.0);
+        let (today_alpha, today_scale, buddies_alpha, buddies_scale) = if going_to_buddies {
+            (
+                old_alpha,
+                1.0 - 0.04 * (1.0 - old_alpha),
+                new_alpha,
+                0.965 + 0.035 * new_alpha,
+            )
+        } else {
+            (
+                new_alpha,
+                0.965 + 0.035 * new_alpha,
+                old_alpha,
+                1.0 - 0.04 * (1.0 - old_alpha),
+            )
+        };
 
-            canvas.draw_text_centered(
-                font,
-                "上次记录",
-                layout.pad_x * scale,
-                (cy_log + title_h * 0.5) * scale,
-                title_px,
-                title_color,
-            );
-            cy_log += title_h;
-            for (label, value) in [
-                ("按键", format_number(scene.summary.last_key_presses)),
-                ("点击", format_number(scene.summary.last_mouse_clicks)),
-            ] {
-                let mid = (cy_log + row_h * 0.5) * scale;
-                canvas.draw_text_centered(font, label, (layout.pad_x + 3.0 * ui_s) * scale, mid, row_px, label_color);
-                let vw = font.measure_text(&value, row_px);
-                canvas.draw_text_centered(font, &value, (total_w - layout.pad_x) * scale - vw, mid, row_px, value_color);
-                cy_log += row_h;
+        let blit_body = |dst: &mut MiniCanvas, body: MiniCanvas, alpha: f32, bscale: f32| {
+            if alpha <= 0.01 {
+                return;
             }
+            let (sw, sh, pixels) = if (bscale - 1.0).abs() > 0.002 {
+                let nw = (body.width as f32 * bscale).round().max(1.0) as u32;
+                let nh = (body.height as f32 * bscale).round().max(1.0) as u32;
+                (nw, nh, resample_premul_bilinear(&body.pixels, body.width, body.height, nw, nh))
+            } else {
+                (body.width, body.height, body.pixels)
+            };
+            let ox = ((bmp_w as f32 - sw as f32) * 0.5).round() as i64;
+            let oy = (body_top * scale + (body.height as f32 - sh as f32) * 0.5).round() as i64;
+            dst.blit_premul_alpha_clipped(
+                ox,
+                oy,
+                sw,
+                sh,
+                &pixels,
+                alpha,
+                clip_left,
+                clip_right,
+                clip_top,
+                clip_bottom,
+            );
+        };
+
+        if today_alpha > 0.01
+            && let Some(today_layout) = morph.today
+        {
+            let body = render_today_body(font, scale, ui_s, draw_scale, scene, today_layout, body_top);
+            blit_body(&mut canvas, body, today_alpha, today_scale);
+        }
+        if buddies_alpha > 0.01
+            && let Some(buddies_layout) = morph.buddies
+        {
+            let emit_targets = going_to_buddies && buddies_alpha > 0.6;
+            let (body, body_targets) = render_buddies_body(
+                font,
+                scale,
+                ui_s,
+                draw_scale,
+                plugin_id,
+                scene,
+                buddies_layout,
+                x,
+                y,
+                body_top,
+                emit_targets,
+            );
+            blit_body(&mut canvas, body, buddies_alpha, buddies_scale);
+            targets.extend(body_targets);
         }
     }
 
+    let anim = scene.details_anim.clamp(0.0, 1.0);
+    let mut out_w = bmp_w;
+    let mut out_h = bmp_h;
+    let mut out_pixels = canvas.pixels;
+    let mut out_x = x * scale;
+    let mut out_y = y * scale;
+
+    if anim < 0.999 {
+        let anim_scale = 0.88 + 0.12 * anim;
+        out_w = ((bmp_w as f32) * anim_scale).round().max(1.0) as u32;
+        out_h = ((bmp_h as f32) * anim_scale).round().max(1.0) as u32;
+        out_pixels = resample_premul_bilinear(&out_pixels, bmp_w, bmp_h, out_w, out_h);
+        for px in out_pixels.chunks_exact_mut(4) {
+            for ch in px.iter_mut() {
+                *ch = (f32::from(*ch) * anim).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let is_right = matches!(pos, "top-right" | "bottom-right");
+        let is_top = matches!(pos, "top-left" | "top-right");
+        if is_right {
+            out_x = (x + total_w) * scale - out_w as f32;
+        }
+        let slide = 5.0 * (1.0 - anim) * draw_scale;
+        out_y = if is_top { y * scale + slide } else { y * scale - slide };
+        out_y = out_y.max(0.0);
+    }
+
+    if !scene.details_open {
+        targets.clear();
+    }
+
     Some(RenderedPart {
-        origin_x: x * scale,
-        origin_y: y * scale,
-        width: bmp_w,
-        height: bmp_h,
-        pixels: canvas.pixels,
+        origin_x: out_x,
+        origin_y: out_y,
+        width: out_w,
+        height: out_h,
+        pixels: out_pixels,
         targets,
     })
 }
@@ -1456,8 +1788,8 @@ impl MiniCanvas {
         }
         let idx = (y as usize * self.width as usize + x as usize) * 4;
         let inv = 1.0 - alpha;
-        for c in 0..3 {
-            let src = color[c].clamp(0.0, 1.0) * alpha;
+        for (c, &ch) in color.iter().enumerate().take(3) {
+            let src = ch.clamp(0.0, 1.0) * alpha;
             let dst = f32::from(self.pixels[idx + c]) / 255.0;
             self.pixels[idx + c] = ((src + dst * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
@@ -1478,18 +1810,50 @@ impl MiniCanvas {
         src: &[u8],
         alpha_mul: f32,
     ) {
+        self.blit_premul_alpha_clipped(
+            ox,
+            oy,
+            w,
+            h,
+            src,
+            alpha_mul,
+            0,
+            i64::from(self.width),
+            0,
+            i64::from(self.height),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_premul_alpha_clipped(
+        &mut self,
+        ox: i64,
+        oy: i64,
+        w: u32,
+        h: u32,
+        src: &[u8],
+        alpha_mul: f32,
+        clip_left: i64,
+        clip_right: i64,
+        clip_top: i64,
+        clip_bottom: i64,
+    ) {
         let mul = alpha_mul.clamp(0.0, 1.0);
         if mul <= 0.0 || src.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
             return;
         }
+        let min_x = clip_left.max(0);
+        let max_x = clip_right.min(i64::from(self.width));
+        let min_y = clip_top.max(0);
+        let max_y = clip_bottom.min(i64::from(self.height));
         for row in 0..h {
             let ty = oy + i64::from(row);
-            if ty < 0 || ty >= i64::from(self.height) {
+            if ty < min_y || ty >= max_y {
                 continue;
             }
             for col in 0..w {
                 let tx = ox + i64::from(col);
-                if tx < 0 || tx >= i64::from(self.width) {
+                if tx < min_x || tx >= max_x {
                     continue;
                 }
                 let si = (row as usize * w as usize + col as usize) * 4;
@@ -1898,6 +2262,9 @@ mod tests {
                 is_gamepad: false,
                 details_open: true,
                 details_page: page,
+                details_page_anim: if page == 1 { 1.0 } else { 0.0 },
+                buddy_scroll_offset: 0,
+                details_anim: 1.0,
                 emoji_bar_peer: None,
                 hovered_target: None,
                 bubble: None,
@@ -1928,5 +2295,121 @@ mod tests {
                 );
             }
         }
+
+        // Scrollable buddy list with 5 online peers: offset 2 shows p3, p4, p5.
+        let mut five_peers = peers;
+        five_peers.push(PeerInfo {
+            nickname: "好友C".into(),
+            client_id: "p4".into(),
+            online: true,
+            today: TodayStats { key_presses: 20, mouse_clicks: 100, active_sec: 120 },
+            first_seen_at: 4,
+            last_seen_at: 10,
+        });
+        five_peers.push(PeerInfo {
+            nickname: "好友D".into(),
+            client_id: "p5".into(),
+            online: true,
+            today: TodayStats { key_presses: 5, mouse_clicks: 10, active_sec: 60 },
+            first_seen_at: 5,
+            last_seen_at: 10,
+        });
+        let vp = HudViewport { width: 280, height: 168, scale: 1.0 };
+        let scene = CntHudScene {
+            summary: &summary,
+            peers: &five_peers,
+            is_gamepad: false,
+            details_open: true,
+            details_page: 1,
+            details_page_anim: 1.0,
+            buddy_scroll_offset: 2,
+            details_anim: 1.0,
+            emoji_bar_peer: Some("p4"),
+            hovered_target: None,
+            bubble: None,
+            floating_emojis: &[],
+        };
+        let layer = render_cnt_hud(&font, vp, "com.bongocat.cnt", &scene).unwrap();
+        assert!(!layer.targets.iter().any(|t| t.id == "peer_select:p1"));
+        assert!(!layer.targets.iter().any(|t| t.id == "peer_select:p2"));
+        assert!(layer.targets.iter().any(|t| t.id == "peer_select:p3"));
+        assert!(layer.targets.iter().any(|t| t.id == "peer_select:p4"));
+        assert!(layer.targets.iter().any(|t| t.id == "peer_select:p5"));
+    }
+
+    #[test]
+    fn morph_transition_interpolates_panel_size_without_overlap() {
+        let Some(font) = bongocat_plugin_hud::load_platform_font().ok() else {
+            return;
+        };
+        let summary = StatsSummary {
+            display: StatsDisplay {
+                visible: true,
+                position: "bottom-left".into(),
+                ..Default::default()
+            },
+            today_date: "2026-12-30".into(),
+            today_active_seconds: 1800,
+            today_key_presses: 500,
+            today_mouse_clicks: 120,
+            today_gamepad_presses: 0,
+            today_gamepad_stick_seconds: 0,
+            last_key_presses: 300,
+            last_mouse_clicks: 80,
+            last_gamepad_presses: 0,
+        };
+        let peers = vec![
+            PeerInfo {
+                nickname: "PeerA".into(),
+                client_id: "p1".into(),
+                online: true,
+                today: TodayStats { key_presses: 900, mouse_clicks: 200, active_sec: 1200 },
+                first_seen_at: 1,
+                last_seen_at: 10,
+            },
+            PeerInfo {
+                nickname: "PeerB".into(),
+                client_id: "p2".into(),
+                online: true,
+                today: TodayStats { key_presses: 400, mouse_clicks: 100, active_sec: 600 },
+                first_seen_at: 2,
+                last_seen_at: 10,
+            },
+            PeerInfo {
+                nickname: "PeerC".into(),
+                client_id: "p3".into(),
+                online: true,
+                today: TodayStats { key_presses: 100, mouse_clicks: 50, active_sec: 300 },
+                first_seen_at: 3,
+                last_seen_at: 10,
+            },
+        ];
+        let vp = HudViewport { width: 280, height: 168, scale: 1.0 };
+        let measure = |anim: f32, page: u8| {
+            let scene = CntHudScene {
+                summary: &summary,
+                peers: &peers,
+                is_gamepad: false,
+                details_open: true,
+                details_page: page,
+                details_page_anim: anim,
+                buddy_scroll_offset: 0,
+                details_anim: 1.0,
+                emoji_bar_peer: None,
+                hovered_target: None,
+                bubble: None,
+                floating_emojis: &[],
+            };
+            let layer = render_cnt_hud(&font, vp, "com.bongocat.cnt", &scene).unwrap();
+            let pill = layer.targets.iter().find(|t| t.id == "pill_toggle").unwrap();
+            let body = layer.targets.iter().find(|t| t.id == "details_body").unwrap();
+            assert!(pill.rect.bottom() <= body.rect.y + 0.01);
+            (body.rect.width, body.rect.height)
+        };
+        let (w0, h0) = measure(0.0, 0);
+        let (wm, hm) = measure(0.5, 1);
+        let (w1, h1) = measure(1.0, 1);
+        assert!(wm > w0 && wm < w1, "width did not morph: {w0} < {wm} < {w1}");
+        assert!(hm > h0 && hm < h1, "height did not morph: {h0} < {hm} < {h1}");
     }
 }
