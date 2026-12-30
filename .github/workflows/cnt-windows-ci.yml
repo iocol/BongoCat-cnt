@@ -2,14 +2,27 @@ name: BongoCat-cnt Windows Cloud Build
 
 on:
   push:
-    branches:
-      - "feat/**"
-      - "main"
-      - "master"
     tags:
       - "v*"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
   workflow_dispatch:
+    inputs:
+      profile:
+        description: "Build profile (fast-test for quick CI, release for full Fat LTO)"
+        required: false
+        default: "fast-test"
+        type: choice
+        options:
+          - fast-test
+          - release
+
+concurrency:
+  group: cnt-windows-ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -24,11 +37,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve version & build mode
+        id: meta
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
+          $isTag = "${{ github.ref }}" -like "refs/tags/v*"
+          $isManual = "${{ github.event_name }}" -eq "workflow_dispatch"
+
+          if ($isTag) {
             $ver = "${{ github.ref_name }}".TrimStart('v')
           } else {
             $nsi = Get-Content "crates/bongocat-packaging/installer/cnt-windows-x64.nsi" -Raw
@@ -38,9 +55,23 @@ jobs:
               throw "Could not parse APP_VERSION from cnt-windows-x64.nsi"
             }
           }
+
+          $shouldBuild = if ($isTag -or $isManual) { "true" } else { "false" }
+          $buildProfile = if ($isTag -or "${{ github.event.inputs.profile }}" -eq "release") {
+            "release"
+          } elseif ($isManual) {
+            "fast-test"
+          } else {
+            "check"
+          }
+
+          "should_build=$shouldBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_profile=$buildProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "INSTALLER_NAME=BongoCat-cnt_${ver}_x64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Resolved APP_VERSION=$ver"
+          "BUILD_PROFILE=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TARGET_SUBDIR=$buildProfile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Resolved APP_VERSION=$ver, SHOULD_BUILD=$shouldBuild, BUILD_PROFILE=$buildProfile"
 
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
@@ -52,38 +83,51 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-x64-${{ steps.meta.outputs.build_profile }}"
+          cache-on-failure: true
 
-      - name: Run bongocat-cnt unit tests
-        run: cargo test -p bongocat-cnt
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p bongocat-cnt -p bongocat-plugin-hud
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p bongocat-platform --lib -- directory_opener
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p bongocat-runtime -- pacing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clippy check bongocat-cnt
         run: cargo clippy -p bongocat-cnt --all-targets -- -D warnings
 
-      - name: Run bongocat-plugin-hud Windows GDI tests
-        run: cargo test -p bongocat-plugin-hud
-
-      - name: Run bongocat-platform directory opener tests
-        run: cargo test -p bongocat-platform --lib -- directory_opener
-
-      - name: Run runtime pacing tests
-        run: cargo test -p bongocat-runtime -- pacing
-
-      - name: Build release binary (bongocat-app)
-        run: cargo build --release -p bongocat-app --features production
+      - name: Build Windows x64 binary (${{ steps.meta.outputs.build_profile }})
+        if: steps.meta.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BUILD_PROFILE -eq 'release') {
+            cargo build --release -p bongocat-app --features production
+          } else {
+            cargo build --profile fast-test -p bongocat-app --features production
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable Windows x64 ZIP
+        if: steps.meta.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $out = "dist-portable"
           if (Test-Path $out) { Remove-Item -Recurse -Force $out }
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item "target\release\bongocat-app.exe" "$out\bongocat-app.exe"
+          Copy-Item "target\$env:TARGET_SUBDIR\bongocat-app.exe" "$out\bongocat-app.exe"
           Copy-Item -Recurse "resources" "$out\resources"
           Compress-Archive -Path "$out\*" -DestinationPath "BongoCat-cnt-v3-windows-x64.zip" -Force
           Get-Item "BongoCat-cnt-v3-windows-x64.zip" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Build NSIS installer (zero-UAC per-user)
+        if: steps.meta.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -102,6 +146,7 @@ jobs:
           Get-Item "$env:INSTALLER_NAME" | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Upload Windows x64 portable artifact
+        if: steps.meta.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: BongoCat-cnt-v3-windows-x64
